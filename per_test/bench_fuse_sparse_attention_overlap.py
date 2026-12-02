@@ -304,6 +304,17 @@ def init_offload_pool(
 
 
 def uninit_offload_pool() -> None:
+    # DSA_SKIP_OFFLOAD_UNINIT=1：不主动拆池，交给进程退出回收。
+    #
+    # 2026-12-02 在 A3 + MemFabric 1.3.0 上单进程可复现：RESULT 行全部打完，
+    # 随后卡在 uninitialize()，State: D，内核栈
+    #   devmm_ioctl_mem_unmap -> devmm_zap_huge_pages -> svm_occupy_da
+    # 日志里 ExportInner size=1073741824 —— 申请 0.06 GiB，实际映射 1 GiB，
+    # 收尾要把这 1 GiB 解映射。而进程退出走的是 exit_mmap -> mn_hlist_release
+    # 另一条路径，不经过这个 ioctl，所以跳过显式拆池有机会绕开。
+    if os.environ.get("DSA_SKIP_OFFLOAD_UNINIT") == "1":
+        print("OFFLOAD_UNINIT skipped (DSA_SKIP_OFFLOAD_UNINIT=1)", flush=True)
+        return
     offload.uninitialize()
 
 
