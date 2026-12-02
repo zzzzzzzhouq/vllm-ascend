@@ -61,6 +61,15 @@ ensure_env() {
 cmd="${1:-help}"
 [ "$#" -gt 0 ] && shift
 
+# 默认后端已是 swap_memory（见 sweep_cases.sh / precision_small.sh /
+# tests/test_fsao_precision.py / bench 的 --cpu-kv-backend default）。
+# 这里只对显式选 offload 的人再喊一次：A3 + MemFabric 1.3.0 上 unmap VMM 大页段
+# 会在 svm_occupy_da 死锁，进程永久 D 态，还会堵住同机其它进程的退出路径。
+if [ "${DSA_CPU_KV_BACKEND:-swap_memory}" = "offload" ]; then
+    echo "⚠⚠ DSA_CPU_KV_BACKEND=offload：已知会卡死驱动 unmap 路径，进程永久 D 态，只能复位/重启。" >&2
+    echo "   除非在复现驱动问题，否则请去掉这个变量，用默认的 swap_memory 即可。" >&2
+fi
+
 case "$cmd" in
     help|-h|--help)
         usage

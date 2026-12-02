@@ -128,7 +128,16 @@ _DRAM_POOL_GB = float(os.environ.get("DSA_DRAM_POOL_GB", "6"))
 # ⚠ 普通 pinned 内存（torch.empty(pin_memory=True)）**不能用**：它没有映射进
 #    设备地址空间，kernel 一读就 "DDR address of the MTE instruction is out of
 #    range" + aicore exception（2026-10-21 实测，会连带把同进程后续 kernel 全搞挂）。
-_CPU_KV_BACKEND = os.environ.get("DSA_CPU_KV_BACKEND", "offload").strip().lower()
+# 默认 swap_memory：offload 在 A3 + MemFabric 1.3.0 上会在 unmap VMM 大页段时
+# 死锁（devmm_mem_unmap -> svm_occupy_da），进程永久 D 态，并堵住同机其它进程
+# 的退出路径（mn_hlist_release -> synchronize_srcu），只能复位/重启恢复。
+_CPU_KV_BACKEND = os.environ.get("DSA_CPU_KV_BACKEND", "swap_memory").strip().lower()
+if _CPU_KV_BACKEND == "offload":
+    print(
+        "⚠⚠ DSA_CPU_KV_BACKEND=offload：已知会卡死驱动 unmap 路径，进程永久 D 态。"
+        "除非在复现驱动问题，否则请改用 swap_memory。",
+        flush=True,
+    )
 
 # selection_membership_map row stride, mirroring the kernel constants in
 # fused_sparse_attention_overlap_service_vector_mla.h:

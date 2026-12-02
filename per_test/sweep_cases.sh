@@ -96,7 +96,13 @@ COMMON_TAIL="$COMMON_TAIL --hit-layout strided"
 # CPU/host KV 后端：两个臂必须一致，否则 A/B 不成立。
 #   offload（默认）= MemFabric 池；swap_memory = torch_npu swapped 宿主内存
 #   （宿主上 MemFabric/HYBM 起不来时用，见 README 的排障节）
-CPU_KV_BACKEND="${DSA_CPU_KV_BACKEND:-offload}"
+# 默认 swap_memory：offload 会在 A3 + MemFabric 1.3.0 上把进程卡成永久 D 态
+# （devmm_mem_unmap -> svm_occupy_da），并堵住同机所有进程的退出路径。
+CPU_KV_BACKEND="${DSA_CPU_KV_BACKEND:-swap_memory}"
+if [ "$CPU_KV_BACKEND" = "offload" ]; then
+    echo "⚠⚠ 后端=offload：已知会在 unmap MemFabric VMM 大页段时死锁（svm_occupy_da），"
+    echo "   进程永久 D 态，只能复位/重启恢复。没有把握请改用 swap_memory。"
+fi
 COMMON_TAIL="$COMMON_TAIL --cpu-kv-backend $CPU_KV_BACKEND"
 # 可选：显式指定 MemFabric 池大小（GiB）。不设时由 bench 按 msl 自动算
 # （64K -> 1.5 GiB，对齐到 2 GiB；若宿主大页映射失败，先试 DRAM_GB=1）。

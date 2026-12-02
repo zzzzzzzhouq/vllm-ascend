@@ -1547,7 +1547,7 @@ def run_case(
     host_kv: dict,
     warmup: int,
     iters: int,
-    cpu_kv_backend: CpuKvBackend = "offload",
+    cpu_kv_backend: CpuKvBackend = "swap_memory",
     use_graph: bool = False,
     hit_ratios: tuple = (1.0,),
     repeat: int = 1,
@@ -2033,9 +2033,13 @@ def parse_args():
     parser.add_argument(
         "--cpu-kv-backend",
         choices=("offload", "swap_memory"),
-        default="offload",
-        help="CPU/host KV init: offload=MemFabric offload.empty (default); "
-        "swap_memory=torch_npu.empty_with_swapped_memory",
+        default="swap_memory",
+        help="CPU/host KV init: swap_memory=torch_npu.empty_with_swapped_memory "
+        "(default); offload=MemFabric offload.empty. "
+        "WARNING: on A3 + MemFabric 1.3.0 the offload pool's VMM segment "
+        "deadlocks in svm_occupy_da when unmapped, leaving the process in "
+        "permanent D state and blocking every other process's exit path. "
+        "Use offload only to reproduce that driver issue.",
     )
     parser.add_argument(
         "--dram-size-gb",
@@ -2381,6 +2385,14 @@ def main():
     need_bytes = estimate_cpu_kv_bytes(plan_msl)
     dram_size_gb = args.dram_size_gb
     if cpu_kv_backend == "offload":
+        # 不是形式上的提醒：这条后端 2026-12-02 在 A3 + MemFabric 1.3.0 上
+        # 连续三次把进程卡成永久 D 态（svm_occupy_da），并连带堵死同机其它
+        # 进程（包括 pytest）的退出路径，只能复位/重启。默认已改为 swap_memory。
+        print(
+            "⚠⚠ cpu_kv_backend=offload：已知会在 unmap MemFabric VMM 大页段时死锁，"
+            "进程永久 D 态。除非是在复现驱动问题，否则请改用 --cpu-kv-backend swap_memory。",
+            flush=True,
+        )
         if dram_size_gb is None:
             dram_size_gb = recommended_dram_size_gb(plan_msl)
         if dram_size_gb * _GIB < need_bytes:
