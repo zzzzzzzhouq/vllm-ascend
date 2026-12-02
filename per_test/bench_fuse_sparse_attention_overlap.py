@@ -400,6 +400,18 @@ def _alloc_shared_host_kv(
     full_kv_fused = _alloc_cpu_kv_tensor(cpu_kv_backend, kv_shape, dt)
     full_rope_fused = _alloc_cpu_kv_tensor(cpu_kv_backend, rope_shape, dt)
 
+    if cpu_kv_backend == "swap_memory":
+        # swapped tensor 也必须填零。2026-12-02：重启后新分配的宿主页带残留数据，
+        # bf16 里出现 NaN，_prime_selection_cache 的 sanity check 直接报
+        # "输出里有 32768 个非有限值"（= bs*q_heads*512，整个输出都是 NaN）。
+        # 之前没暴露只是因为新页恰好全零，日志里那句"CPU 池本来就是零"是运气。
+        # 当前 torch_npu 上 zero_() 已实测安全（探针：empty_with_swapped_memory
+        # (32,128,512) bf16 + zero_() 正常返回）。注释里 SIGSEGV 的警告针对的是
+        # 别的 build，若在你的环境上段错误，这里需要换成 zeros + copy_。
+        _fill_host_kv_inplace(full_kv_fused)
+        _fill_host_kv_inplace(full_rope_fused)
+        print("FULL_KV_HOST backend=swap_memory zeroed in place", flush=True)
+
     if cpu_kv_backend == "offload":
         # Timing only: inplace zero; do NOT torch.randn (extra host malloc).
         _fill_host_kv_inplace(full_kv_fused)
