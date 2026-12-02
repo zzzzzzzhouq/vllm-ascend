@@ -53,7 +53,7 @@ echo "   日志        : $LOG"
 echo "   开始        : $(date +%H:%M:%S)"
 echo "==================================================================="
 
-pytest -sv "$HERE/tests/test_fsao_precision.py" -k "$K" >"$LOG" 2>&1
+pytest -sv --junitxml="${LOG%.log}.xml" "$HERE/tests/test_fsao_precision.py" -k "$K" >"$LOG" 2>&1
 rc=$?
 
 echo "==================================================================="

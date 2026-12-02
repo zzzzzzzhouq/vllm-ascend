@@ -76,6 +76,41 @@ def _terminate_procs(processes):
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline and any(p.poll() is None for p in live):
         time.sleep(0.1)
+    stuck = [p for p in live if p.poll() is None]
+    if stuck:
+        # 不升级到 SIGKILL。SIGKILL 会把 bench 钉在 devmm_mem_unmap 里，
+        # 变成 State: D 的 svm_occupy_da，之后连退出都要等 MMU notifier
+        # 的 SRCU 宽限期，整台机器只能重启。宁可留着，让人来看。
+        print(
+            "  ⚠ 这些进程收到 SIGTERM 后 10 秒仍未退出，可能卡在 NPU 收尾路径："
+            f"{[p.pid for p in stuck]}\n"
+            "     不要 kill -9。先看 /proc/<pid>/stack，确认是否 svm_occupy_da / "
+            "mn_hlist_release。",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _run_serial(cmd):
+    """串行跑一个 bench，并且**永远不发 SIGKILL**。
+
+    这里原来用的是 subprocess.run，看着等价，但它在 KeyboardInterrupt 时
+    的 finally 里会调 process.kill()，也就是 SIGKILL。2026-12-02 就是这一行
+    把一个正在 devmm_mem_unmap 里的 bench 打死，留下 State: D +
+    svm_occupy_da，之后两个 pytest 在退出时等 MMU notifier 的 SRCU 宽限期，
+    一起挂成 D 态，只能重启机器。Popen + communicate 自己接 KeyboardInterrupt，
+    才能保证走 SIGTERM（bench 那边已经把它转成 KeyboardInterrupt）。
+    """
+
+    child = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        out, err = child.communicate()
+    except KeyboardInterrupt:
+        _terminate_procs([child])
+        raise
+    return types.SimpleNamespace(stdout=out, stderr=err, returncode=child.returncode)
 
 
 def _build_stamp() -> str:
@@ -594,8 +629,7 @@ def main() -> None:
             proc = types.SimpleNamespace(stdout=out, stderr=err, returncode=code)
         else:
             prefix = shlex.split(args.launcher[(i - 1) % len(args.launcher)]) if args.launcher else []
-            proc = subprocess.run([*prefix, sys.executable, args.bench, *bench_args],
-                                  capture_output=True, text=True)
+            proc = _run_serial([*prefix, sys.executable, args.bench, *bench_args])
         k = _collect(proc.stdout, "KERNEL", "kernel_p50_us")
         e = _collect(proc.stdout, "RESULT", "p50_ms")
         for line in proc.stdout.splitlines():

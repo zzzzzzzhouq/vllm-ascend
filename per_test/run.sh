@@ -99,7 +99,11 @@ case "$cmd" in
         # shellcheck disable=SC1091
         source "$HERE/job_guard.sh"
         acquire_per_test_job_lock "precision-full" || exit 1
-        exec pytest -sv "$HERE/tests/test_fsao_precision.py" "$@"
+        # 结果先落盘再跑：进程退出阶段卡在驱动里时（State: D），pytest 的
+        # 输出可能永远刷不完整，但 junit xml 是在 sessionfinish 之前写好的。
+        mkdir -p "$HERE/logs"
+        JUNIT="$HERE/logs/precision_full_$(date +%Y%m%d-%H%M%S).xml"
+        exec pytest -sv --junitxml="$JUNIT" "$HERE/tests/test_fsao_precision.py" "$@"
         ;;
     perf)
         # 标准曲线；SMOKE=1 时交给 sweep_cases.sh 用假 bench 空跑。

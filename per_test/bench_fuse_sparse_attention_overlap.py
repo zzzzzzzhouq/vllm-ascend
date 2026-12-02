@@ -20,6 +20,7 @@ import math
 import os
 import pathlib
 import shutil
+import signal
 import sys
 import tempfile
 from typing import Literal
@@ -69,6 +70,44 @@ torch_npu.npu.set_device(0)
 torch.npu.set_option({"ACL_PRECISION_MODE": "must_keep_origin_dtype"})
 fused = torch.ops._C_ascend.npu_fused_sparse_attention_overlap
 empty_swapped = getattr(torch_npu, "empty_with_swapped_memory", None)
+
+
+def _raise_keyboard_interrupt(signum, frame):
+    """SIGTERM -> KeyboardInterrupt，让下面的 finally 有机会跑完。
+
+    默认的 SIGTERM 会当场结束进程，`finally` 一个都不执行。2026-12-02 那次
+    就是 bench 在 devmm_mem_unmap 里被 SIGKILL 打死，卡成 State: D +
+    svm_occupy_da，之后所有退出时释放 NPU 内存的进程（两个 pytest）都等在
+    MMU notifier 的 SRCU 宽限期上，只能重启整机。SIGTERM 走这条路而不是
+    直接死，收尾才有机会把 unmap 做完。
+    """
+    raise KeyboardInterrupt(f"signal {signum}")
+
+
+def _release_device_memory(stage: str) -> None:
+    """在进程还活着的时候把 NPU 侧收尾做完。
+
+    顺序是有讲究的：先 synchronize 把队列排空（此时 AICore 上还有任务就去
+    unmap，正是驱动死锁的典型触发条件），再 gc + empty_cache 把 torch 的
+    显存还回去。任何一步失败都只打印，不抛 —— 这个函数跑在 finally 里，
+    再抛异常会把真正的退出码盖掉。
+
+    前后各打一行，因为这一段的失败形式是"进程不动了"：日志停在
+    `RELEASE exit begin` 就说明卡在 synchronize，停在 `empty_cache` 之后
+    就说明卡在更下面的解释器退出/unmap 路径。没有这两行只能靠猜。
+    """
+    print(f"RELEASE {stage} begin", flush=True)
+    try:
+        torch.npu.synchronize()
+    except Exception as exc:
+        print(f"RELEASE_WARN {stage} synchronize {type(exc).__name__}: {exc}", flush=True)
+    try:
+        gc.collect()
+        torch.npu.empty_cache()
+    except Exception as exc:
+        print(f"RELEASE_WARN {stage} empty_cache {type(exc).__name__}: {exc}", flush=True)
+    print(f"RELEASE {stage} done", flush=True)
+
 
 # The operator ships in two shapes and they differ by a positional argument, so
 # the caller cannot assume one. This branch's baseline (mte_fuse_0723) takes 14;
@@ -2412,4 +2451,15 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # 见 _raise_keyboard_interrupt：SIGTERM 必须走 KeyboardInterrupt，不能直接死。
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("INTERRUPTED 收到 SIGTERM/Ctrl-C，已走完 finally 收尾", flush=True)
+        sys.exit(130)
+    finally:
+        # 最外层：连 offload 池都拆完之后，再把 NPU 队列排空、显存还回去。
+        # 放在这里而不是 main() 里面，是因为 main() 的 finally 里还有
+        # uninit_offload_pool()，那一步要先把池拆了才能 empty_cache。
+        _release_device_memory("exit")
