@@ -130,18 +130,18 @@ def _diagnose(pid, cmdline):
 
 def _npu_processes():
     """Best-effort residue report; this command is diagnostic only."""
-    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0").split(",", 1)[0].strip()
-    if not visible.isdigit():
-        visible = "0"
+    # 直接 `npu-smi info`：这版驱动没有 `-t proc`（type 列表里只有 proc-mem），
+    # 传了会报 "Error parameter of -t"。全卡一起打，避免 ASCEND_RT_VISIBLE_DEVICES
+    # 没设时漏看别人卡上的残留。
     try:
         result = subprocess.run(
-            ["npu-smi", "info", "-t", "proc", "-i", visible],
+            ["npu-smi", "info"],
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
         )
-        print("\n===== npu-smi 本卡进程（用于核对残留）=====", flush=True)
+        print("\n===== npu-smi 全卡进程（用于核对残留）=====", flush=True)
         print((result.stdout or result.stderr).strip(), flush=True)
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"npu-smi 残留检查不可用：{exc}", flush=True)
