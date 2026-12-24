@@ -8,31 +8,13 @@
 
 PR 实测口径为 Atlas A3、GLM-5.1-w4a8、TP8/EP8、PD 8+8、bs=8、prompt=4096、output=512。 TPOT P90 为 63.15 ms → 60.75 ms（-3.80%），TPOT mean -3.69%，吞吐 +3.55%，单算子 kernel 0.1325 ms → 0.0970 ms（-26.8%）。这些数字来自 PR 实测，当前分支的验收仍需在我方 A3 同卡、同参数、同后端（`DSA_CPU_KV_BACKEND` 两臂一致）上做 A/B 复测。
 
-## 2. 数据流总览
+## 2. 算子原始流程与 A3 优化位置
 
-```text
-host tiling
-  └─ workspaceSize_ += 2*actCoreNum*64*8*4                 [⑥ 握手区]
-device Process()
-  ├─ RunAllCoreSelectionUpdate()                            [① workerCount*2]
-  ├─ ZeroHelperSyncArea() + SyncAll                        [⑥ 清零与可见性]
-  └─ PreloadPipeline()
-       ├─ target：PublishHelperCredit → MergeKv → WaitMergeDone → FixValidSize
-       ├─ helper：WaitHelperCredit → MergeKv → SignalMergeDone
-       └─ MergeKv()
-            ├─ sparseBlockSize==1：winStart += 32，Phase A/B/C                 [②]
-            ├─ hit run：CopyInSelectionKvRun
-            ├─ pair hit：pairLo/pairHi + blockCount=2                     [③]
-            └─ miss/update：收集 UB 下标 → FlushDirectSelectionUpdate       [④]
-attention pipeline
-  └─ QKᵀ → softmax → AV
-selection 回写
-  └─ CopyOutSelectionUpdateFromKvMerge()
-       ├─ directWrittenWindowMask_ 命中后在函数内 continue                 [④]
-       ├─ base += 2 解 packed plan                                         [⑤ Opt04]
-       ├─ cachedPairTransposed 复用 pair 地址关系                          [⑤ Opt02]
-       └─ sparseWriteback 只读 update token                                [⑤ Opt03]
-```
+![fused_sparse_attention_overlap A3 数据流与优化位置](FSAO_A3_Optimization_Flow.svg)
+
+原始算子先由 host 完成 tiling 和 workspace 布局，device 侧通过 `Process()` 启动选择更新与 PreloadPipeline。每个任务进入 `MergeKv` 后，命中项从 Selection Cache 读取，未命中项从 Full KV 读取，所有 token 被拼入 merge buffer，随后由 QKᵀ、softmax 和 AV 完成注意力计算。回写阶段再把 update token 写回 Selection Cache。
+
+图中的橙色节点标出了 A3 优化挂载的位置。选择更新扩大 AIV 子核参与数，MergeKv 增加 32-token 窗口和离散搬运合并，UB 中的数据同时服务 merge GM 和 Selection Cache 两条写回路径，通用回写减少重复地址计算和无效读回，空闲核通过 helper 机制参与 MergeKv 搬运。
 
 ## 3. 文件与函数地图
 

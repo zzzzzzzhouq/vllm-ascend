@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="920" viewBox="0 0 1500 920">
+  <defs>
+    <marker id="arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto"><path d="M0,0 L12,6 L0,12 Z" fill="#52606d"/></marker>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#9aa5b1" flood-opacity="0.35"/></filter>
+  </defs>
+  <rect width="1500" height="920" fill="#f7f9fc"/>
+  <text x="70" y="58" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="30" font-weight="700" fill="#1f2933">fused_sparse_attention_overlap A3 数据流与优化位置</text>
+  <text x="70" y="92" font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" fill="#52606d">灰色节点表示原始算子流程，橙色标记表示 A3 优化挂载位置</text>
+
+  <g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" text-anchor="middle" filter="url(#shadow)">
+    <rect x="70" y="145" width="240" height="90" rx="14" fill="#e8edf3" stroke="#8795a1" stroke-width="2"/>
+    <text x="190" y="182" fill="#1f2933">Host tiling</text><text x="190" y="211" fill="#52606d" font-size="15">workspace / blockDim</text>
+    <rect x="370" y="145" width="240" height="90" rx="14" fill="#e8edf3" stroke="#8795a1" stroke-width="2"/>
+    <text x="490" y="182" fill="#1f2933">Process</text><text x="490" y="211" fill="#52606d" font-size="15">选择更新与流水启动</text>
+    <rect x="670" y="145" width="240" height="90" rx="14" fill="#e8edf3" stroke="#8795a1" stroke-width="2"/>
+    <text x="790" y="182" fill="#1f2933">PreloadPipeline</text><text x="790" y="211" fill="#52606d" font-size="15">target / helper 分工</text>
+    <rect x="970" y="145" width="240" height="90" rx="14" fill="#e8edf3" stroke="#8795a1" stroke-width="2"/>
+    <text x="1090" y="182" fill="#1f2933">MergeKv</text><text x="1090" y="211" fill="#52606d" font-size="15">命中、miss、update</text>
+  </g>
+  <path d="M310 190 H370 M610 190 H670 M910 190 H970" stroke="#52606d" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+  <g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" text-anchor="middle" filter="url(#shadow)">
+    <rect x="185" y="340" width="270" height="100" rx="14" fill="#fff1dc" stroke="#e08a1e" stroke-width="3"/>
+    <text x="320" y="378" fill="#8a4b08" font-weight="700">① 选择更新</text><text x="320" y="408" fill="#52606d" font-size="15">workerCount × 2</text>
+    <rect x="615" y="340" width="270" height="100" rx="14" fill="#fff1dc" stroke="#e08a1e" stroke-width="3"/>
+    <text x="750" y="378" fill="#8a4b08" font-weight="700">② 窗口化与离散合并</text><text x="750" y="408" fill="#52606d" font-size="15">32-token / run / pair / single</text>
+    <rect x="1045" y="340" width="270" height="100" rx="14" fill="#fff1dc" stroke="#e08a1e" stroke-width="3"/>
+    <text x="1180" y="378" fill="#8a4b08" font-weight="700">③ UB 双路回填</text><text x="1180" y="408" fill="#52606d" font-size="15">merge GM + Selection Cache</text>
+  </g>
+  <path d="M1090 235 V300 H750 V340 M490 235 V340 H320 M1090 235 V340 H1180" stroke="#e08a1e" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+  <g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="18" text-anchor="middle" filter="url(#shadow)">
+    <rect x="70" y="555" width="300" height="100" rx="14" fill="#e8edf3" stroke="#8795a1" stroke-width="2"/>
+    <text x="220" y="593" fill="#1f2933">Merge buffer</text><text x="220" y="623" fill="#52606d" font-size="15">连续 KV 供注意力流水消费</text>
+    <rect x="470" y="555" width="300" height="100" rx="14" fill="#e8edf3" stroke="#8795a1" stroke-width="2"/>
+    <text x="620" y="593" fill="#1f2933">QKᵀ → softmax → AV</text><text x="620" y="623" fill="#52606d" font-size="15">注意力数学路径</text>
+    <rect x="870" y="555" width="300" height="100" rx="14" fill="#fff1dc" stroke="#e08a1e" stroke-width="3"/>
+    <text x="1020" y="593" fill="#8a4b08" font-weight="700">④ 兜底回写瘦身</text><text x="1020" y="623" fill="#52606d" font-size="15">base += 2 / pair cache / sparseWriteback</text>
+    <rect x="1270" y="555" width="170" height="100" rx="14" fill="#fff1dc" stroke="#e08a1e" stroke-width="3"/>
+    <text x="1355" y="593" fill="#8a4b08" font-weight="700">⑤ 闲核 helper</text><text x="1355" y="623" fill="#52606d" font-size="15">credit / done</text>
+  </g>
+  <path d="M750 440 V500 H220 V555 M750 440 V555 H620 M1180 440 V555 H1020 M1090 235 V500 H1355 V555" stroke="#52606d" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+
+  <g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="17" fill="#52606d">
+    <rect x="70" y="735" width="1370" height="115" rx="14" fill="#ffffff" stroke="#c9d2dc" stroke-width="2"/>
+    <text x="100" y="775">说明</text>
+    <text x="180" y="775">① 修复 AIV 子核利用率</text>
+    <text x="430" y="775">② 减少窗口级 scalar 收尾并合并离散搬运</text>
+    <text x="850" y="775">③ 同一份 UB 数据分别写 merge GM 和 Selection Cache</text>
+    <text x="100" y="815">④ 只回读需要更新的 token，并缓存 pair 地址关系</text>
+    <text x="620" y="815">⑤ 用空闲核分担 MergeKv，通过 ring 完成背压与回执</text>
+  </g>
+</svg>
