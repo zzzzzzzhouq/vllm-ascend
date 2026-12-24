@@ -398,7 +398,7 @@ workspaceSize_ += 2 * actCoreNum * 64 * 8 * 4;
 
 `numHelpers_`、`partSize`、`WaitHelperCredit`、`SignalMergeDone`、`FixValidSize`。
 
-### 4.3 优化③ UB 直写 Selection Cache（原 Opt05）
+### 4.3 优化③ UB 直写 Selection Cache
 
 #### 原实现
 
@@ -542,7 +542,7 @@ FlushDirectSelectionUpdate(directUpdateDstSlot, directUpdateUbIdx,
 
 `FlushDirectSelectionUpdate`、`directUpdateUbIdx`、`directWrittenWindowMask_`。
 
-### 4.4 优化④ 回写兜底路径瘦身（原 Opt02/03/04）
+### 4.4 优化④ 回写兜底路径瘦身
 
 三项都在 `CopyOutSelectionUpdateFromKvMerge`，mask 短路之后才执行。
 
@@ -658,7 +658,7 @@ Opt04 省**scalar 控制流**，Opt02 省**GM scalar 读与地址计算**，Opt0
 
 `base += 2`、`cachedPairTransposed`、`sparseWriteback`。
 
-### 4.5 优化⑤ pair 地址排序与双块搬运（原 Opt01）
+### 4.5 优化⑤ pair 地址排序与双块搬运
 
 #### 原实现
 
