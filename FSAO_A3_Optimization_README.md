@@ -406,7 +406,9 @@ miss KV 原先先从 Full KV 进入 UB，再写 `kvMergeGm_`，回写阶段重�
 
 #### 新实现
 
-Full KV miss 进入 UB 后，第一路写 merge GM，保证 C1 可以继续消费连续 KV，第二路直接写 Selection Cache，避免为了回填再从 merge GM 读回一次。两路使用同一个 UB 来源下标，直写收集数组保存目标 slot 和 UB slot 的对应关系。代码上，Phase B 记录 `directUpdateUbIdx` 和 `directUpdateDstSlot`，Phase C 调用 `CopyOutMrgeResult` 完成 merge GM 写入，随后调用 `FlushDirectSelectionUpdate` 完成 Selection Cache 写入。
+在 target 路径中，Full KV miss 进入 UB 后，第一路写 merge GM，保证 C1 可以继续消费连续 KV，第二路直接写 Selection Cache，避免为了回填再从 merge GM 读回一次。两路使用同一个 UB 来源下标，直写收集数组保存目标 slot 和 UB slot 的对应关系。代码上，Phase B 记录 `directUpdateUbIdx` 和 `directUpdateDstSlot`，Phase C 调用 `CopyOutMrgeResult` 完成 merge GM 写入，随后调用 `FlushDirectSelectionUpdate` 完成 Selection Cache 写入。
+
+helper 只执行自己分片的第一路搬运。它通过 `InitHelperV0` 复用 target 的 `kvMergeGm_`，把对应 S2 区间写入 merge GM。由于 `directWritebackActive` 和特殊 Selection 快速路径都带有 `!isHelperV0_` 守卫，helper 不收集 `directUpdateUbIdx/directUpdateDstSlot`，也不执行 Selection Cache 的 UB 直写。helper 完成搬运后通过 done ring 通知 target，Selection Cache 回写仍由 target 的回写逻辑负责。
 
 ```cpp
 // service_vector_mla.h:3518-3535
