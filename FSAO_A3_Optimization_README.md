@@ -49,6 +49,16 @@ selection 回写
 | ⑥ helper 握手 | `service_vector_mla.h` | credit/done、收尾 | 4251-4438 | `SignalMergeDone`, `WaitHelperCredit` |
 | ⑥ workspace | `tiling.cpp` | `GetWorkspaceSize` | 398-403 | `2 * actCoreNum * 64 * 8 * 4` |
 
+## 领导先看四个结论
+
+**离散搬移的合并方式**。窗口内的 token 仍按逻辑顺序处理，物理地址只在当前相邻 pair 内做 `pairLo/pairHi` 归一化。连续命中优先扩成 run，两个命中可以用 `blockCount = 2` 一次搬入 UB，pair 条件不满足时回到 `CopyInSingleKv`。因此优化覆盖了连续命中、离散命中和普通 miss 三种情况，路径之间有明确的回退关系。
+
+**scalar 控制开销的削减**。`winStart += 32` 把外层收尾从 pair 粒度提到窗口粒度，`slotBuf[32]` 让一个窗口的 plan 先解码、后分类，`base += 2` 让回写扫描一次处理 packed plan 的两个半字，`cachedPairTransposed` 让同一个 pair 的地址关系只推导一次。源码减少的是重复判断、重复地址计算和重复同步，不能直接等同于减少某个固定数量的汇编指令。
+
+**一次 UB 搬运的双路回填**。Full KV miss 只需要先进入 UB 一次。`CopyOutMrgeResult` 把这份 UB 数据写入 merge GM，供注意力流水使用，`FlushDirectSelectionUpdate` 同时从同一份 UB 数据写入 Selection Cache。直写成功的窗口通过 mask 在通用回写函数内部短路，尾窗、溢出窗口和特殊路径继续沿用通用回写。
+
+**闲核的使用和同步**。helper 与 target 执行同一段 `MergeKv`，通过不同的 `helperPartIdx_` 计算互补 S2 区间。target 用 credit 发布写许可，helper 完成搬运后用 done 回执，target 等待回执并合并 valid size。每轮先清零 ring，helper 发布 done 前做 `pipe_barrier(PIPE_ALL)`，防止读到上一轮计数或尚未落 GM 的数据。
+
 ## 4. 六个优化点逐项讲解
 
 ### 4.1 全 AIV 子核参与选择更新（P0 修复）
@@ -96,6 +106,8 @@ if (workerCount == 0 || workerIdx >= workerCount) return;
 #### 原实现
 
 原循环以 token pair 推进，每一对都携带 plan 解码、地址判断和 buffer 收尾。TopK 的外层 128 次 pair 迭代被组织成 8 次 32-token 窗口迭代，但窗口内部仍然扫描 token。
+
+现场讲这段代码时，可以把它理解成一个三段式流水。Phase A 只负责把计划读进 `slotBuf`，Phase B 只负责判断命中、miss 和 update 并安排搬运，Phase C 统一处理窗口收尾。这样做减少了每个 pair 都重复执行的收尾控制流，搬运本身仍然遵守 token 的逻辑顺序。
 
 #### 新实现
 
@@ -199,6 +211,8 @@ Phase A 把 32 个 packed plan 解到 `slotBuf[32]`。plan `>0` 是命中，真�
 旧的 `CanUsePairedSelectionCopy` 要求第二个物理 offset 大于第一个。物理地址反序时退回两次 单块搬运，K 和 RoPE 各自发两条 DataCopy。
 
 #### 新实现
+
+这里解决的是离散命中最容易浪费带宽的情况。TopK 中相邻的两个逻辑 token，物理 slot 可能前后颠倒。代码只交换当前 pair 的读取端点，让 stride 变成可用的正向距离，再把两个 block 一次搬入 UB。UB 中的逻辑位置由调用方继续维护，因此下游注意力看到的顺序不变。
 
 ```cpp
 // service_vector_mla.h:1255-1268
@@ -359,6 +373,8 @@ if (unlikely(!usePairedCopy)) {
 miss KV 原先先从 Full KV 进入 UB，再写 `kvMergeGm_`，回写阶段重新从 `kvMergeGm_` 读回 UB， 最后才写 Selection Cache，形成 Full KV → UB → merge GM → UB → Selection Cache 的重复路径。
 
 #### 新实现
+
+这一节要把“搬一次，写两处”讲清楚。Full KV miss 进入 UB 后，第一路写 merge GM，保证 C1 可以继续消费连续 KV，第二路直接写 Selection Cache，避免为了回填再从 merge GM 读回一次。两路使用同一个 UB 来源下标，直写收集数组保存目标 slot 和 UB slot 的对应关系。
 
 ```cpp
 // service_vector_mla.h:3518-3535
@@ -615,6 +631,8 @@ Opt04 省**scalar 控制流**，Opt02 省**GM scalar 读与地址计算**，Opt0
 #### 原实现
 
 空闲 AIV 直接退出。新路径要求 `coreNum - usedCoreNum >= usedCoreNum`，只有空闲核足够为每个 活跃核提供一个 helper 时才开启。
+
+helper 的定位是搬运协作者。它不参与 Vec1、Vec2，也不直接推动 Cube 计算，因此注意力数学和主流水语义保持原样。它只分担 MergeKv 最重的 GM 到 UB、UB 到 merge GM 搬运。
 
 #### 新实现
 
