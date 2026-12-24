@@ -140,7 +140,7 @@ Phase A 把 32 个 packed plan 解到 `slotBuf[32]`。plan `>0` 是命中，真�
 
 空闲 AIV 直接退出。新路径要求 `coreNum - usedCoreNum >= usedCoreNum`，只有空闲核足够为每个 活跃核提供一个 helper 时才开启。
 
-helper 的定位是搬运协作者。它不参与 Vec1、Vec2，也不直接推动 Cube 计算，因此注意力数学和主流水语义保持原样。它只分担 MergeKv 最重的 GM 到 UB、UB 到 merge GM 搬运。同步上，target 先通过 `PublishHelperCredit` 发布写许可，helper 通过 `WaitHelperCredit` 取得许可后执行同一段 `MergeKv`，完成后在 `SignalMergeDone` 中执行 `pipe_barrier(PIPE_ALL)` 并原子累加 done，target 用 `WaitMergeDone` 等待回执，最后由 `FixValidSize` 合并双方有效长度。每轮开始前 `ZeroHelperSyncArea` 清空两条 ring，避免旧计数干扰新任务。
+helper 的职责是处理自己分片的 MergeKv 搬运。它从 Selection Cache 或 host Full KV 读取 token 到 UB，再把 UB 中的结果写入 target 共用的 `kvMergeGm_`。helper 不参与 Vec1、Vec2，也不直接推动 Cube 计算，因此注意力数学和主流水语义保持原样。同步上，target 先通过 `PublishHelperCredit` 发布写许可，helper 通过 `WaitHelperCredit` 取得许可后执行同一段 `MergeKv`，完成后在 `SignalMergeDone` 中执行 `pipe_barrier(PIPE_ALL)` 并原子累加 done，target 用 `WaitMergeDone` 等待回执，最后由 `FixValidSize` 合并双方有效长度。每轮开始前 `ZeroHelperSyncArea` 清空两条 ring，避免旧计数干扰新任务。
 
 #### 新实现
 
@@ -408,7 +408,7 @@ miss KV 原先先从 Full KV 进入 UB，再写 `kvMergeGm_`，回写阶段重�
 
 在 target 路径中，Full KV miss 进入 UB 后，第一路写 merge GM，保证 C1 可以继续消费连续 KV，第二路直接写 Selection Cache，避免为了回填再从 merge GM 读回一次。两路使用同一个 UB 来源下标，直写收集数组保存目标 slot 和 UB slot 的对应关系。代码上，Phase B 记录 `directUpdateUbIdx` 和 `directUpdateDstSlot`，Phase C 调用 `CopyOutMrgeResult` 完成 merge GM 写入，随后调用 `FlushDirectSelectionUpdate` 完成 Selection Cache 写入。
 
-helper 只执行自己分片的第一路搬运。它通过 `InitHelperV0` 复用 target 的 `kvMergeGm_`，把对应 S2 区间写入 merge GM。由于 `directWritebackActive` 和特殊 Selection 快速路径都带有 `!isHelperV0_` 守卫，helper 不收集 `directUpdateUbIdx/directUpdateDstSlot`，也不执行 Selection Cache 的 UB 直写。helper 完成搬运后通过 done ring 通知 target，Selection Cache 回写仍由 target 的回写逻辑负责。
+helper 只执行自己分片的第一路搬运。它通过 `InitHelperV0` 复用 target 的 `kvMergeGm_`，把从 Selection Cache 或 host Full KV 搬入 UB 的结果写入对应 S2 区间。由于 `directWritebackActive` 和特殊 Selection 快速路径都带有 `!isHelperV0_` 守卫，helper 不收集 `directUpdateUbIdx/directUpdateDstSlot`，也不执行 Selection Cache 的 UB 直写。Selection Cache 回写由 target 负责，helper 完成搬运后通过 done ring 通知 target。
 
 ```cpp
 // service_vector_mla.h:3518-3535
