@@ -1,4 +1,4 @@
-# fused_sparse_attention_overlap A3（arch22）优化代码讲解
+# fused_sparse_attention_overlap A3（arch22）优化实现说明
 
 ## 1. 摘要
 
@@ -36,7 +36,7 @@ selection 回写
 
 ## 3. 文件与函数地图
 
-| 优化点 | 文件 | 函数或区域 | 当前主线行号 | 现场关键字 |
+| 优化点 | 文件 | 函数或区域 | 当前主线行号 | 代码定位关键字 |
 |---|---|---|---:|---|
 | ① 全 AIV 选择更新 | `service_vector_mla.h` | `RunAllCoreSelectionUpdate` | 2493-2503 | `workerCount = GetBlockNum() * 2` |
 | ② 32-token 窗口 | `service_vector_mla.h` | `MergeKv` 窗口分支 | 3415-3566 | `winStart += 32`, `slotBuf` |
@@ -49,17 +49,17 @@ selection 回写
 | ⑥ helper 握手 | `service_vector_mla.h` | credit/done、收尾 | 4251-4438 | `SignalMergeDone`, `WaitHelperCredit` |
 | ⑥ workspace | `tiling.cpp` | `GetWorkspaceSize` | 398-403 | `2 * actCoreNum * 64 * 8 * 4` |
 
-## 领导先看四个结论
+## 优化主线
 
-**离散搬移的合并方式**。窗口内的 token 仍按逻辑顺序处理，物理地址只在当前相邻 pair 内做 `pairLo/pairHi` 归一化。连续命中优先扩成 run，两个命中可以用 `blockCount = 2` 一次搬入 UB，pair 条件不满足时回到 `CopyInSingleKv`。因此优化覆盖了连续命中、离散命中和普通 miss 三种情况，路径之间有明确的回退关系。
+窗口内的 token 仍按逻辑顺序处理，物理地址只在当前相邻 pair 内做 `pairLo/pairHi` 归一化。连续命中优先扩成 run，两个命中可以用 `blockCount = 2` 一次搬入 UB，pair 条件不满足时回到 `CopyInSingleKv`。这套路径覆盖连续命中、离散命中和普通 miss 三种情况，并通过条件判断保留完整的回退链路。
 
-**scalar 控制开销的削减**。`winStart += 32` 把外层收尾从 pair 粒度提到窗口粒度，`slotBuf[32]` 让一个窗口的 plan 先解码、后分类，`base += 2` 让回写扫描一次处理 packed plan 的两个半字，`cachedPairTransposed` 让同一个 pair 的地址关系只推导一次。源码减少的是重复判断、重复地址计算和重复同步，不能直接等同于减少某个固定数量的汇编指令。
+`winStart += 32` 把外层收尾从 pair 粒度提到窗口粒度，`slotBuf[32]` 让一个窗口的 plan 先解码、后分类，`base += 2` 让回写扫描一次处理 packed plan 的两个半字，`cachedPairTransposed` 让同一个 pair 的地址关系只推导一次。源码层面的收益来自重复判断、重复地址计算和重复同步的减少，不能直接等同于某个固定数量的汇编指令减少。
 
-**一次 UB 搬运的双路回填**。Full KV miss 只需要先进入 UB 一次。`CopyOutMrgeResult` 把这份 UB 数据写入 merge GM，供注意力流水使用，`FlushDirectSelectionUpdate` 同时从同一份 UB 数据写入 Selection Cache。直写成功的窗口通过 mask 在通用回写函数内部短路，尾窗、溢出窗口和特殊路径继续沿用通用回写。
+Full KV miss 只需要先进入 UB 一次。`CopyOutMrgeResult` 把这份 UB 数据写入 merge GM，供注意力流水使用，`FlushDirectSelectionUpdate` 同时从同一份 UB 数据写入 Selection Cache。直写成功的窗口通过 mask 在通用回写函数内部短路，尾窗、溢出窗口和特殊路径继续沿用通用回写。
 
-**闲核的使用和同步**。helper 与 target 执行同一段 `MergeKv`，通过不同的 `helperPartIdx_` 计算互补 S2 区间。target 用 credit 发布写许可，helper 完成搬运后用 done 回执，target 等待回执并合并 valid size。每轮先清零 ring，helper 发布 done 前做 `pipe_barrier(PIPE_ALL)`，防止读到上一轮计数或尚未落 GM 的数据。
+helper 与 target 执行同一段 `MergeKv`，通过不同的 `helperPartIdx_` 计算互补 S2 区间。target 用 credit 发布写许可，helper 完成搬运后用 done 回执，target 等待回执并合并 valid size。每轮先清零 ring，helper 发布 done 前做 `pipe_barrier(PIPE_ALL)`，保证 target 读取时数据已经落入 GM，且同步计数属于当前轮次。
 
-## 4. 六个优化点逐项讲解
+## 4. 六个优化点
 
 ### 4.1 全 AIV 子核参与选择更新（P0 修复）
 
@@ -97,7 +97,7 @@ if (workerCount == 0 || workerIdx >= workerCount) return;
 
 只有 `UseSetResidentSelection()` 成立时才进入选择更新。其余场景在函数开头返回，原行为保持不变。
 
-#### 现场搜索关键字
+#### 代码定位
 
 `RunAllCoreSelectionUpdate`、`workerCount = GetBlockNum() * 2`。
 
@@ -107,7 +107,7 @@ if (workerCount == 0 || workerIdx >= workerCount) return;
 
 原循环以 token pair 推进，每一对都携带 plan 解码、地址判断和 buffer 收尾。TopK 的外层 128 次 pair 迭代被组织成 8 次 32-token 窗口迭代，但窗口内部仍然扫描 token。
 
-现场讲这段代码时，可以把它理解成一个三段式流水。Phase A 只负责把计划读进 `slotBuf`，Phase B 只负责判断命中、miss 和 update 并安排搬运，Phase C 统一处理窗口收尾。这样做减少了每个 pair 都重复执行的收尾控制流，搬运本身仍然遵守 token 的逻辑顺序。
+该窗口流程分为三个阶段。Phase A 负责把计划读进 `slotBuf`，Phase B 负责判断命中、miss 和 update 并安排搬运，Phase C 统一处理窗口收尾。这样可以减少每个 pair 都重复执行的收尾控制流，同时保持 token 的逻辑顺序。
 
 #### 新实现
 
@@ -200,7 +200,7 @@ Phase A 把 32 个 packed plan 解到 `slotBuf[32]`。plan `>0` 是命中，真�
 
 快速窗口仅用于 `sparseBlockSize == 1` 且计划源可用的分支。尾窗、非窗口化 block size、计划 异常或 miss 地址非法时，保留的 pair 循环继续处理。
 
-#### 现场搜索关键字
+#### 代码定位
 
 `winStart += 32`、`slotBuf`、`Phase C`。
 
@@ -362,7 +362,7 @@ if (unlikely(!usePairedCopy)) {
 
 要求两个 token 都是有效 Selection hit、paired copy 开关开启、stride 合法且不溢出 int32。 连续命中先走 run，pair 失败走 `CopyInSingleKv`。
 
-#### 现场搜索关键字
+#### 代码定位
 
 `pairLo`、`pairHi < pairLo`、`blockCount = 2`。
 
@@ -506,7 +506,7 @@ FlushDirectSelectionUpdate(directUpdateDstSlot, directUpdateUbIdx,
 
 `CopyOutSelectionUpdateFromKvMerge()` 仍然会被调用。它在 2726-2731 检查 mask，已直写窗口 进入函数后 `continue`，这是函数内短路，不是取消调用。尾窗、溢出窗口和 `MergeKvFromSelection`、`MergeKvFromSelectionWithSparseUpdates` 等特殊快速路径仍由通用回写 兜底，这两个特殊路径带 `!isHelperV0_` 守卫。
 
-#### 现场搜索关键字
+#### 代码定位
 
 `FlushDirectSelectionUpdate`、`directUpdateUbIdx`、`directWrittenWindowMask_`。
 
@@ -622,7 +622,7 @@ Opt04 省**scalar 控制流**，Opt02 省**GM scalar 读与地址计算**，Opt0
 
 这三项只作用于未被直写 mask 跳过的通用回写。update 密度超过阈值、pair 不可复用或尾窗时， 保留的通用路径继续执行。
 
-#### 现场搜索关键字
+#### 代码定位
 
 `base += 2`、`cachedPairTransposed`、`sparseWriteback`。
 
@@ -886,6 +886,6 @@ workspaceSize_ += 2 * actCoreNum * 64 * 8 * 4;
 
 必须满足空闲核数量对活跃核一对一覆盖。helper 参与时，`MergeKvFromSelection`、 `MergeKvFromSelectionWithSparseUpdates` 和直写收集都由 `!isHelperV0_` 守卫保护，helper 只搬运。 不满足门控时完全走单核原路径。
 
-#### 现场搜索关键字
+#### 代码定位
 
 `numHelpers_`、`partSize`、`WaitHelperCredit`、`SignalMergeDone`、`FixValidSize`。
