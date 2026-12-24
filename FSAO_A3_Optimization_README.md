@@ -20,60 +20,18 @@ PR 实测口径为 Atlas A3、GLM-5.1-w4a8、TP8/EP8、PD 8+8、bs=8、prompt=40
 
 | 优化点 | 文件 | 函数或区域 | 当前主线行号 | 代码定位关键字 |
 |---|---|---|---:|---|
-| ① 全 AIV 选择更新 | `service_vector_mla.h` | `RunAllCoreSelectionUpdate` | 2493-2503 | `workerCount = GetBlockNum() * 2` |
-| ② 32-token 窗口 | `service_vector_mla.h` | `MergeKv` 窗口分支 | 3415-3566 | `winStart += 32`, `slotBuf` |
-| ③ pair 双块搬运 | `service_vector_mla.h` | `CanUsePairedSelectionCopy`, `CopyInSelectionKvPair`, `CopyInSingleKv`, `CopyInKv` | 1135-1310, 3478-3499 | `pairLo`, `blockCount = 2` |
-| ④ UB 直写 | `service_vector_mla.h` | `FlushDirectSelectionUpdate`、回写 mask | 1371-1445, 2726-2731 | `directWrittenWindowMask_` |
-| ⑤ Opt04 | `service_vector_mla.h` | `CopyOutSelectionUpdateFromKvMerge` | 2741-2750 | `base += 2` |
-| ⑤ Opt02/03 | `service_vector_mla.h` | 同上 | 2751-2909 | `cachedPairTransposed`, `sparseWriteback` |
-| ⑥ helper 开关 | `kernel_mla.h` | `InitCalcParamsEach` | 602-625 | `numHelpers_` |
-| ⑥ helper 分片 | `service_vector_mla.h` | `MergeKv` | 3334-3361 | `helperPartIdx_`, `partSize` |
-| ⑥ helper 握手 | `service_vector_mla.h` | credit/done、收尾 | 4251-4438 | `SignalMergeDone`, `WaitHelperCredit` |
-| ⑥ workspace | `tiling.cpp` | `GetWorkspaceSize` | 398-403 | `2 * actCoreNum * 64 * 8 * 4` |
+| ① 32-token 窗口 | `service_vector_mla.h` | `MergeKv` 窗口分支 | 3415-3566 | `winStart += 32`, `slotBuf` |
+| ② helper 开关与分片 | `kernel_mla.h`、`service_vector_mla.h` | `InitCalcParamsEach`、`MergeKv` | 602-625, 3334-3361 | `numHelpers_`, `helperPartIdx_`, `partSize` |
+| ② helper 握手与 workspace | `service_vector_mla.h`、`tiling.cpp` | credit/done、收尾、`GetWorkspaceSize` | 4251-4438, 398-403 | `SignalMergeDone`, `WaitHelperCredit`, `2 * actCoreNum * 64 * 8 * 4` |
+| ③ UB 直写 | `service_vector_mla.h` | `FlushDirectSelectionUpdate`、回写 mask | 1371-1445, 2726-2731 | `directWrittenWindowMask_` |
+| ④ 回写瘦身 Opt04 | `service_vector_mla.h` | `CopyOutSelectionUpdateFromKvMerge` | 2741-2750 | `base += 2` |
+| ④ 回写瘦身 Opt02/03 | `service_vector_mla.h` | 同上 | 2751-2909 | `cachedPairTransposed`, `sparseWriteback` |
+| ⑤ pair 双块与独立搬运 | `service_vector_mla.h` | `CanUsePairedSelectionCopy`, `CopyInSelectionKvPair`, `CopyInSingleKv`, `CopyInKv` | 1135-1310, 3478-3499 | `pairLo`, `blockCount = 2` |
+| ⑥ 全 AIV 选择更新 | `service_vector_mla.h` | `RunAllCoreSelectionUpdate` | 2493-2503 | `workerCount = GetBlockNum() * 2` |
 
 ## 4. 六个优化点
 
-### 4.1 全 AIV 子核参与选择更新（P0 修复）
-
-#### 原实现
-
-`workerIdx` 按 `(GetBlockIdx()/2)*2 + GetSubBlockIdx()` 覆盖两个 AIV 子核，但旧的 `workerCount` 只有 `GetBlockNum()`。第二个子核进入越界判断后直接 return，选择更新只使用一半 worker。
-
-```cpp
-// 优化前的 RunAllCoreSelectionUpdate
-// 旧实现只按 block 数量计 worker。
-// workerIdx 实际覆盖两个 AIV 子核。
-uint32_t workerCount = GetBlockNum();
-uint32_t workerIdx = (GetBlockIdx() / 2) * 2 + GetSubBlockIdx();
-if (workerCount == 0 || workerIdx >= workerCount) {
-    return;
-}
-```
-
-#### 新实现
-
-```cpp
-// service_vector_mla.h:2499-2503
-// 这里把两个 AIV 子核都纳入分工。
-// 越界判断因此不会误伤第二个子核。
-uint32_t workerCount = GetBlockNum() * 2;
-uint32_t workerIdx = (GetBlockIdx() / 2) * 2 + GetSubBlockIdx();
-if (workerCount == 0 || workerIdx >= workerCount) return;
-```
-
-#### 为什么快
-
-这是**并行度修复**。单行 plan 处理逻辑没有改，静态分行从半数 AIV 扩展到全部 AIV，省掉 闲置子核带来的墙钟时间。
-
-#### 生效条件与回退路径
-
-只有 `UseSetResidentSelection()` 成立时才进入选择更新。其余场景在函数开头返回，原行为保持不变。
-
-#### 代码定位
-
-`RunAllCoreSelectionUpdate`、`workerCount = GetBlockNum() * 2`。
-
-### 4.2 32-token 窗口化（Phase A/B/C）
+### 4.1 优化① 32-token 窗口化（Phase A/B/C）
 
 #### 原实现
 
@@ -176,429 +134,7 @@ Phase A 把 32 个 packed plan 解到 `slotBuf[32]`。plan `>0` 是命中，真�
 
 `winStart += 32`、`slotBuf`、`Phase C`。
 
-### 4.3 pair 地址排序与双块搬运（Opt01）
-
-#### 原实现
-
-旧的 `CanUsePairedSelectionCopy` 要求第二个物理 offset 大于第一个。物理地址反序时退回两次 单块搬运，K 和 RoPE 各自发两条 DataCopy。
-
-#### 新实现
-
-这里解决的是离散命中最容易浪费带宽的情况。TopK 中相邻的两个逻辑 token，物理 slot 可能前后颠倒。代码只交换当前 pair 的读取端点，让 stride 变成可用的正向距离，再把两个 block 一次搬入 UB。UB 中的逻辑位置由调用方继续维护，因此下游注意力看到的顺序不变。连续命中先走 `CopyInSelectionKvRun`，离散命中尝试 `CopyInSelectionKvPair`，pair 条件不满足时调用 `CopyInSingleKv`，普通 miss 则由 `CopyInKv` 计算 Full KV 地址后进入同一条单 token 回退路径。
-
-```cpp
-// service_vector_mla.h:1255-1268
-// 只对当前两个命中 slot 做物理地址归一化。
-// TopK 的逻辑顺序保持不变。
-int64_t pairLo = selectionTokenOffset1;
-int64_t pairHi = selectionTokenOffset2;
-if (pairHi < pairLo) {
-    pairLo = selectionTokenOffset2;
-    pairHi = selectionTokenOffset1;
-}
-if (selectionPairedCopyActive_ && selectionHit1 && selectionHit2 &&
-    CanUsePairedSelectionCopy(pairLo, pairHi, kvSrcStride, ropeSrcStride)) {
-    CopyInSelectionKvPair(mte2Size, mte3Size, mergeMte3Idx,
-                          pairLo, kvSrcStride, ropeSrcStride);
-    return;
-}
-```
-
-`CopyInSelectionKvPair`（1212-1231）把 `blockCount` 设为 2，并分别用 `kvSrcStride` 和 `ropeSrcStride` 发 K、RoPE 两条双块 DataCopy。窗口 Phase B 在 3478-3499 也使用同一逻辑。这里**只交换当前这一对的物理读取顺序，不是对 整个 TopK 排序**。连续 run 优先，pair 不成时退回单块 copy，所有分支都有回退。
-
-```cpp
-// service_vector_mla.h:1208-1231
-// blockCount=2 让一次 DataCopy 搬两个 slot。
-// K 与 RoPE 使用各自 stride，写入连续 UB 区域。
-__aicore__ inline void CopyInSelectionKvPair(
-    int64_t &mte2Size, int64_t mte3Size, int64_t mergeMte3Idx,
-    int64_t selectionTokenOffset, int64_t kvSrcStride, int64_t ropeSrcStride)
-{
-    DataCopyExtParams copyParams;
-    copyParams.blockCount = 2;
-    copyParams.blockLen = constInfo.headDim * sizeof(KV_T);
-    copyParams.srcStride = kvSrcStride;
-    copyParams.dstStride = 0;
-    DataCopyPadExtParams<KV_T> padParams;
-    DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * 32 * 512 +
-        (mte2Size - mte3Size) * constInfo.headDim],
-        selectionKvCacheGm_[selectionTokenOffset * constInfo.headDim],
-        copyParams, padParams);
-    copyParams.blockLen = constInfo.headDimRope * sizeof(KV_T);
-    copyParams.srcStride = ropeSrcStride;
-    DataCopyPad(ropeMergUb_[mergeMte3Idx % 2 * 32 * 64 +
-        (mte2Size - mte3Size) * constInfo.headDimRope],
-        selectionKRopeGm_[selectionTokenOffset * constInfo.headDimRope],
-        copyParams, padParams);
-    mte2Size += 2;
-}
-```
-
-pair 条件不满足时，代码会回到 `CopyInSingleKv`，每次只搬一个逻辑 token。它同时覆盖 Selection Cache 命中和 Full KV miss，`selectionTokenOffset` 决定数据源，`mte2Size` 记录写入 UB 的位置。
-
-```cpp
-// service_vector_mla.h:1151-1183
-__aicore__ inline void CopyInSingleKv(
-    int64_t &mte2Size, int64_t mte3Size, int64_t mergeMte3Idx, int64_t realS2Idx,
-    int64_t keyBNBOffset, int64_t selectionTokenOffset,
-    int64_t s2IdLimit, const RunInfo &runInfo)
-{
-    // 两个来源都无效时，当前 token 不进入 merge 缓冲。
-    if (selectionTokenOffset < 0 && keyBNBOffset < 0) {
-        return;
-    }
-    // 尾部 token 可能不足一个 sparse block，先计算实际搬运长度。
-    int64_t validS2Count =
-        (realS2Idx + constInfo.sparseBlockSize > s2IdLimit ?
-            s2IdLimit - realS2Idx : constInfo.sparseBlockSize);
-    DataCopyExtParams intriParams;
-    intriParams.blockLen = validS2Count * constInfo.headDim * sizeof(KV_T);
-    intriParams.blockCount = 1;
-    intriParams.dstStride = 0;
-    intriParams.srcStride = 0;
-    DataCopyPadExtParams<KV_T> padParams;
-    // 命中项从 Selection Cache 读取，未命中项从 Full KV 读取。
-    if (selectionTokenOffset >= 0) {
-        DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * 32 * 512 +
-            (mte2Size - mte3Size) * constInfo.headDim],
-            selectionKvCacheGm_[selectionTokenOffset * constInfo.headDim],
-            intriParams, padParams);
-    } else {
-        DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * 32 * 512 +
-            (mte2Size - mte3Size) * constInfo.headDim],
-            keyGm_[keyBNBOffset * constInfo.headDim], intriParams, padParams);
-    }
-    intriParams.blockLen = validS2Count * constInfo.headDimRope * sizeof(KV_T);
-    if (selectionTokenOffset >= 0) {
-        DataCopyPad(ropeMergUb_[mergeMte3Idx % 2 * 32 * 64 +
-            (mte2Size - mte3Size) * constInfo.headDimRope],
-            selectionKRopeGm_[selectionTokenOffset * constInfo.headDimRope],
-            intriParams, padParams);
-    } else {
-        DataCopyPad(ropeMergUb_[mergeMte3Idx % 2 * 32 * 64 +
-            (mte2Size - mte3Size) * constInfo.headDimRope],
-            keyRopeGm_[keyBNBOffset * constInfo.headDimRope], intriParams, padParams);
-    }
-    mte2Size += validS2Count;
-}
-```
-
-`CopyInKv` 先尝试连续 run 和 pair copy，失败后对两个 token 分别调用 `CopyInSingleKv`。当两个 token 都来自 Full KV 且 `CanUsePairedKvCopy` 不成立时，也会走同一条独立搬运回退路径，并记录各自的 UB 下标供直写或后续回写使用。
-
-```cpp
-// service_vector_mla.h:1272-1286
-// pair copy 失败后，命中项保留 Selection slot，miss 项计算 Full KV 地址。
-// 每个 token 都单独推进 mte2Size，并记录 miss 在 UB 中的槽位。
-int64_t keyOffset1 = selectionHit1 ? -1 : GetKeyGmOffset(realS2Idx1, runInfo, s2IdLimit);
-int64_t keyOffset2 = selectionHit2 ? -1 : GetKeyGmOffset(realS2Idx2, runInfo, s2IdLimit);
-int64_t singleSlot1 = mte2Size - mte3Size;
-CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx, realS2Idx1, keyOffset1,
-               selectionHit1 ? selectionTokenOffset1 : -1, s2IdLimit, runInfo);
-int64_t singleSlot2 = mte2Size - mte3Size;
-CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx, realS2Idx2, keyOffset2,
-               selectionHit2 ? selectionTokenOffset2 : -1, s2IdLimit, runInfo);
-if (!selectionHit1 && keyOffset1 >= 0) {
-    ubTokenIdx1 = singleSlot1;
-}
-if (!selectionHit2 && keyOffset2 >= 0) {
-    ubTokenIdx2 = singleSlot2;
-}
-return;
-```
-
-```cpp
-// service_vector_mla.h:1289-1310
-// 两个 token 都是 Full KV 时，pair stride 不合法也逐个搬运。
-// fallbackSlot 用来把实际写入位置传给后续 Selection Cache 回写。
-if (unlikely(!usePairedCopy)) {
-    int64_t fallbackSlot1 = mte2Size - mte3Size;
-    CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx,
-        realS2Idx1, keyOffset1, -1, s2IdLimit, runInfo);
-    int64_t fallbackSlot2 = mte2Size - mte3Size;
-    CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx,
-        realS2Idx2, keyOffset2, -1, s2IdLimit, runInfo);
-    if (keyOffset1 >= 0) {
-        ubTokenIdx1 = fallbackSlot1;
-    }
-    if (keyOffset2 >= 0) {
-        ubTokenIdx2 = fallbackSlot2;
-    }
-}
-```
-
-#### 为什么快
-
-这是**DataCopy 条数优化**。满足 stride 时，K 和 RoPE 各由两条变一条。增加的只是当前 pair 的一次比较和可能的交换，UB 逻辑顺序仍靠 pair 转置信息保持。
-
-#### 生效条件与回退路径
-
-要求两个 token 都是有效 Selection hit、paired copy 开关开启、stride 合法且不溢出 int32。 连续命中先走 run，pair 失败走 `CopyInSingleKv`。
-
-#### 代码定位
-
-`pairLo`、`pairHi < pairLo`、`blockCount = 2`。
-
-### 4.4 UB 直写 Selection Cache（Opt05）
-
-#### 原实现
-
-miss KV 原先先从 Full KV 进入 UB，再写 `kvMergeGm_`，回写阶段重新从 `kvMergeGm_` 读回 UB， 最后才写 Selection Cache，形成 Full KV → UB → merge GM → UB → Selection Cache 的重复路径。
-
-#### 新实现
-
-Full KV miss 进入 UB 后，第一路写 merge GM，保证 C1 可以继续消费连续 KV，第二路直接写 Selection Cache，避免为了回填再从 merge GM 读回一次。两路使用同一个 UB 来源下标，直写收集数组保存目标 slot 和 UB slot 的对应关系。代码上，Phase B 记录 `directUpdateUbIdx` 和 `directUpdateDstSlot`，Phase C 调用 `CopyOutMrgeResult` 完成 merge GM 写入，随后调用 `FlushDirectSelectionUpdate` 完成 Selection Cache 写入。
-
-```cpp
-// service_vector_mla.h:3518-3535
-// miss/update 取数时记录 UB 来源和 Selection 目标。
-// 超过 32 条立即放弃直写，避免数组越界。
-if (directCollectEnabled && directUpdateCount >= 0) {
-    bool takeUpdate0 = slotBuf[cur] < 0 && ubTokenIdx0 >= 0;
-    bool takeUpdate1 = slotBuf[cur + 1] < 0 && ubTokenIdx1 >= 0;
-    if (directUpdateCount + (int64_t)takeUpdate0 + (int64_t)takeUpdate1 > 32) {
-        directUpdateCount = -1;
-    } else {
-        if (takeUpdate0) {
-            directUpdateUbIdx[directUpdateCount] = ubTokenIdx0;
-            directUpdateDstSlot[directUpdateCount] = -slotBuf[cur] - 1;
-            directUpdateCount++;
-        }
-        if (takeUpdate1) {
-            directUpdateUbIdx[directUpdateCount] = ubTokenIdx1;
-            directUpdateDstSlot[directUpdateCount] = -slotBuf[cur + 1] - 1;
-            directUpdateCount++;
-        }
-    }
-}
-```
-
-```cpp
-// service_vector_mla.h:1378-1421
-// 非完整窗口直接返回，交给 readback 路径。
-// count==0 只有确认收集过本批次才设置 mask。
-int64_t count = updateCount;
-updateCount = 0;
-collectEnabled = true;
-if ((mte3Size & 31) != 0 || mte2Size - mte3Size != 32) {
-    return;
-}
-int64_t windowIdx = mte3Size >> 5;
-if (windowIdx >= 32) {
-    return;
-}
-if (count <= 0) {
-    if (count == 0 && batchCollected) {
-        directWrittenWindowMask_ |= (1U << static_cast<uint32_t>(windowIdx));
-    }
-    return;
-}
-int64_t ubBase = mergeMte3Idx % 2 * 32 * 512;
-int64_t ropeUbBase = mergeMte3Idx % 2 * 32 * 64;
-DataCopyExtParams kvParams;
-kvParams.blockLen = constInfo.headDim * sizeof(KV_T);
-kvParams.srcStride = 0;
-kvParams.dstStride = 0;
-DataCopyExtParams ropeParams;
-ropeParams.blockLen = constInfo.headDimRope * sizeof(KV_T);
-ropeParams.srcStride = 0;
-ropeParams.dstStride = 0;
-```
-
-```cpp
-// service_vector_mla.h:1408-1444
-// 连续的 UB slot 和目标 slot 合并为一个 run。
-// 这里直接从 UB 写 Selection Cache，省去 merge GM 读回。
-int64_t idx = 0;
-while (idx < count) {
-    int64_t destinationSlot = updateDstSlot[idx];
-    int64_t destinationBlockTableIdx = destinationSlot / selectionKvBlockSize_;
-    int64_t destinationBlockOffset = destinationSlot % selectionKvBlockSize_;
-    int32_t destinationBlockNum = selectionKvBlockTableGm_.GetValue(
-        selectionRow * selectionMaxBlockNum_ + destinationBlockTableIdx);
-    int64_t srcStart = updateUbIdx[idx];
-    int64_t runLen = 1;
-    while (idx + runLen < count &&
-           updateDstSlot[idx + runLen] == destinationSlot + runLen &&
-           updateUbIdx[idx + runLen] == srcStart + runLen &&
-           destinationBlockOffset + runLen < selectionKvBlockSize_) {
-        runLen++;
-    }
-    if (destinationBlockNum >= 0) {
-        kvParams.blockCount = runLen;
-        int64_t dstKvAddr =
-            (static_cast<int64_t>(destinationBlockNum) * selectionKvBlockSize_ +
-             destinationBlockOffset) * static_cast<int64_t>(constInfo.headDim);
-        DataCopyPad(selectionKvCacheGm_[dstKvAddr],
-            kvMergUb_[ubBase + srcStart * static_cast<int64_t>(constInfo.headDim)], kvParams);
-        if (constInfo.headDimRope > 0) {
-            ropeParams.blockCount = runLen;
-            int64_t dstRopeAddr =
-                (static_cast<int64_t>(destinationBlockNum) * selectionKvBlockSize_ +
-                 destinationBlockOffset) * static_cast<int64_t>(constInfo.headDimRope);
-            DataCopyPad(selectionKRopeGm_[dstRopeAddr],
-                ropeMergUb_[ropeUbBase + srcStart * static_cast<int64_t>(constInfo.headDimRope)],
-                ropeParams);
-        }
-    }
-    idx += runLen;
-}
-directWrittenWindowMask_ |= (1U << static_cast<uint32_t>(windowIdx));
-```
-
-```cpp
-// service_vector_mla.h:2726-2731
-// 回写函数仍然进入这里。
-// mask 命中后只跳过当前窗口。
-int64_t directWindowIdx = (localOffset - s2GmStartOffset) >> 5;
-if (directWindowIdx < 32 &&
-    ((directWrittenWindowMask_ >> static_cast<uint32_t>(directWindowIdx)) & 1U) != 0) {
-    localOffset += writeCount;
-    continue;
-}
-```
-
-```cpp
-// service_vector_mla.h:3557-3562
-// merge 结果路径始终保留。
-// 直写是否生效由 batchCollected 和窗口门控决定。
-CopyOutMrgeResult(mte2Size, mte3Size, s2GmStartOffset, mergeMte3Idx, runInfo);
-bool batchCollected = directCollectEnabled && useSelectionPlanSource;
-FlushDirectSelectionUpdate(directUpdateDstSlot, directUpdateUbIdx,
-    directUpdateCount, directCollectEnabled, mte3Size, mte2Size,
-    mergeMte3Idx, directSelectionRow, batchCollected);
-```
-
-#### 为什么快
-
-这是**搬运字节和控制流优化**。miss 数据仍要写 merge 缓冲供 C1 使用，但 Selection Cache 更新直接从 UB 写出，省掉 merge GM 的读回和回写前的地址重推导。
-
-#### 生效条件与回退路径
-
-必须同时满足窗口起点 32 对齐、窗口恰好 32 token、`useSelectionPlanSource`、 `sparseBlockSize == 1`、收集未溢出。收集超过 32 条会置 `-1` 放弃直写。`count == 0` 只有在 `batchCollected` 时才设置 mask。成功后 `directWrittenWindowMask_ |= (1U << windowIdx)`。
-
-`CopyOutSelectionUpdateFromKvMerge()` 仍然会被调用。它在 2726-2731 检查 mask，已直写窗口 进入函数后 `continue`，这是函数内短路，不是取消调用。尾窗、溢出窗口和 `MergeKvFromSelection`、`MergeKvFromSelectionWithSparseUpdates` 等特殊快速路径仍由通用回写 兜底，这两个特殊路径带 `!isHelperV0_` 守卫。
-
-#### 代码定位
-
-`FlushDirectSelectionUpdate`、`directUpdateUbIdx`、`directWrittenWindowMask_`。
-
-### 4.5 回写兜底路径瘦身（Opt02/03/04）
-
-三项都在 `CopyOutSelectionUpdateFromKvMerge`，mask 短路之后才执行。
-
-#### Opt04 按 pair 解码
-
-```cpp
-// service_vector_mla.h:2741-2750
-// 一次读取两个 packed plan 值。
-// base += 2 让低半字和高半字成对处理。
-int64_t cachedPairOffset = -1;
-bool cachedPairTransposed = false;
-for (int64_t base = 0; base < writeCount; base += 2) {
-    int64_t basePlanIdx = localOffset - s2GmStartOffset + base;
-    int64_t cachedPackedPlanIdx = basePlanIdx >> 1;
-    uint32_t cachedPackedPlanValue = packedPlanLocal.GetValue(cachedPackedPlanIdx);
-    int64_t pairCount = (base + 1 < writeCount) ? 2 : 1;
-```
-
-packed plan 原本就存在。本次改动是把逐 token 扫描改为 `base += 2`，复用一次 `GetValue`，省每 token 的除法、缓存比较和奇偶分支。这里不能写成“引入打包”或“计算量减半”。
-
-#### Opt02 缓存 pair 转置关系
-
-paired copy 可能因物理地址反序而交换 UB 内的两个逻辑 token。旧路径对每个 update 重推 `GetRealS2Idx`、`GetKeyGmOffset` 和 `CanUsePairedKvCopy`。新路径用 `cachedPairOffset/cachedPairTransposed` 在同一 pair 内复用关系，命中 Selection 的 pair 直接 跳过 Full KV 地址推导。省的是重复的 GM scalar 读和地址计算，不是 attention 数学。
-
-```cpp
-// service_vector_mla.h:2764-2808
-// 同一个 pair 只计算一次物理转置关系。
-// cachedPairTransposed 复用给 pair 内第二个 update。
-if (constInfo.sparseBlockSize == 1 && pairOffset + 1 < s2ProcessSize) {
-    bool pairTransposed;
-    if (pairOffset == cachedPairOffset) {
-        pairTransposed = cachedPairTransposed;
-    } else {
-        bool pairHasSelectionHit = false;
-        int64_t pairPlanIdx = pairOffset - s2GmStartOffset;
-        if (pairPlanIdx >= 0 && pairPlanIdx + 1 < planCount) {
-            int64_t pairPackedPlanIdx = pairPlanIdx / 2;
-            uint32_t pairPackedPlanValue =
-                pairPackedPlanIdx == cachedPackedPlanIdx ? cachedPackedPlanValue :
-                packedPlanLocal.GetValue(pairPackedPlanIdx);
-            int16_t pairPlan0 = static_cast<int16_t>(pairPackedPlanValue & 0xFFFFU);
-            int16_t pairPlan1 = static_cast<int16_t>(pairPackedPlanValue >> 16);
-            pairHasSelectionHit = IsSelectionPlanHit(pairPlan0) ||
-                IsSelectionPlanHit(pairPlan1);
-        }
-        pairTransposed = false;
-        if (!pairHasSelectionHit) {
-            int64_t realS2Idx0 = -1;
-            int64_t realS2Idx1 = -1;
-            GetRealS2Idx(pairOffset, realS2Idx0, runInfo.topKBaseOffset, runInfo);
-            GetRealS2Idx(pairOffset + 1, realS2Idx1, runInfo.topKBaseOffset, runInfo);
-            int64_t keyOffset0 = GetKeyGmOffset(realS2Idx0, runInfo, s2IdLimit);
-            int64_t keyOffset1 = GetKeyGmOffset(realS2Idx1, runInfo, s2IdLimit);
-            int64_t keySrcStride = 0;
-            int64_t keyRopeSrcStride = 0;
-            bool usedPairedCopy = keyOffset0 >= 0 && keyOffset1 >= 0 &&
-                CanUsePairedKvCopy(realS2Idx0, realS2Idx1, keyOffset0, keyOffset1,
-                    s2IdLimit, runInfo, keySrcStride, keyRopeSrcStride);
-            pairTransposed = usedPairedCopy && keyOffset1 < keyOffset0;
-        }
-        cachedPairOffset = pairOffset;
-        cachedPairTransposed = pairTransposed;
-    }
-}
-```
-
-#### Opt03 稀疏读回
-
-```cpp
-// service_vector_mla.h:2828-2864
-// update 稀疏时按需读取，密集时走整窗分支。
-// 这里增加 copy 次数换取更少的 GM 字节。
-const bool sparseWriteback = (updateCount * 4 <= writeCount);
-if (sparseWriteback) {
-    kvParams.blockCount = 1;
-    ropeParams.blockCount = 1;
-    for (int64_t i = 0; i < updateCount; i++) {
-        int64_t srcSlotIdx = updateSrcIdx[i];
-        DataCopyPad(kvMergUb_[srcSlotIdx * static_cast<int64_t>(constInfo.headDim)],
-            kvMergeGm_[runInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 +
-                       (localOffset + srcSlotIdx) * static_cast<int64_t>(constInfo.headDim)],
-            kvParams, padParams);
-        if (constInfo.headDimRope > 0) {
-            DataCopyPad(ropeMergUb_[srcSlotIdx * static_cast<int64_t>(constInfo.headDimRope)],
-                kvMergeGm_[runInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 +
-                           512 * static_cast<int64_t>(constInfo.headDim) +
-                           (localOffset + srcSlotIdx) * static_cast<int64_t>(constInfo.headDimRope)],
-                ropeParams, padParams);
-        }
-    }
-} else {
-    kvParams.blockCount = writeCount;
-    DataCopyPad(kvMergUb_, kvMergeGm_[runInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 +
-        localOffset * static_cast<int64_t>(constInfo.headDim)], kvParams, padParams);
-    ropeParams.blockCount = writeCount;
-    DataCopyPad(ropeMergUb_, kvMergeGm_[runInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 +
-        512 * static_cast<int64_t>(constInfo.headDim) +
-        localOffset * static_cast<int64_t>(constInfo.headDimRope)], ropeParams, padParams);
-}
-```
-
-update 不超过四分之一时只读需要回写的 token。K=512、RoPE=64、2B，32 token/3 update 的 yq 源仓库参考账为 36,864B → 3,456B，约 -90.6%。代价必须同时说明，DataCopy 由 2 条升为 6 条，单条 blockLen 变短，这是“更多小拷贝换更少字节”。阈值不满足时继续整窗读回。
-
-#### 为什么快
-
-Opt04 省**scalar 控制流**，Opt02 省**GM scalar 读与地址计算**，Opt03 省**搬运字节数**， 但 Opt03 不省 DataCopy 条数。
-
-#### 生效条件与回退路径
-
-这三项只作用于未被直写 mask 跳过的通用回写。update 密度超过阈值、pair 不可复用或尾窗时， 保留的通用路径继续执行。
-
-#### 代码定位
-
-`base += 2`、`cachedPairTransposed`、`sparseWriteback`。
-
-### 4.6 空闲核 helper 搬运
+### 4.2 优化② 空闲核 helper 搬运
 
 #### 原实现
 
@@ -861,3 +397,465 @@ workspaceSize_ += 2 * actCoreNum * 64 * 8 * 4;
 #### 代码定位
 
 `numHelpers_`、`partSize`、`WaitHelperCredit`、`SignalMergeDone`、`FixValidSize`。
+
+### 4.3 优化③ UB 直写 Selection Cache（原 Opt05）
+
+#### 原实现
+
+miss KV 原先先从 Full KV 进入 UB，再写 `kvMergeGm_`，回写阶段重新从 `kvMergeGm_` 读回 UB， 最后才写 Selection Cache，形成 Full KV → UB → merge GM → UB → Selection Cache 的重复路径。
+
+#### 新实现
+
+Full KV miss 进入 UB 后，第一路写 merge GM，保证 C1 可以继续消费连续 KV，第二路直接写 Selection Cache，避免为了回填再从 merge GM 读回一次。两路使用同一个 UB 来源下标，直写收集数组保存目标 slot 和 UB slot 的对应关系。代码上，Phase B 记录 `directUpdateUbIdx` 和 `directUpdateDstSlot`，Phase C 调用 `CopyOutMrgeResult` 完成 merge GM 写入，随后调用 `FlushDirectSelectionUpdate` 完成 Selection Cache 写入。
+
+```cpp
+// service_vector_mla.h:3518-3535
+// miss/update 取数时记录 UB 来源和 Selection 目标。
+// 超过 32 条立即放弃直写，避免数组越界。
+if (directCollectEnabled && directUpdateCount >= 0) {
+    bool takeUpdate0 = slotBuf[cur] < 0 && ubTokenIdx0 >= 0;
+    bool takeUpdate1 = slotBuf[cur + 1] < 0 && ubTokenIdx1 >= 0;
+    if (directUpdateCount + (int64_t)takeUpdate0 + (int64_t)takeUpdate1 > 32) {
+        directUpdateCount = -1;
+    } else {
+        if (takeUpdate0) {
+            directUpdateUbIdx[directUpdateCount] = ubTokenIdx0;
+            directUpdateDstSlot[directUpdateCount] = -slotBuf[cur] - 1;
+            directUpdateCount++;
+        }
+        if (takeUpdate1) {
+            directUpdateUbIdx[directUpdateCount] = ubTokenIdx1;
+            directUpdateDstSlot[directUpdateCount] = -slotBuf[cur + 1] - 1;
+            directUpdateCount++;
+        }
+    }
+}
+```
+
+```cpp
+// service_vector_mla.h:1378-1421
+// 非完整窗口直接返回，交给 readback 路径。
+// count==0 只有确认收集过本批次才设置 mask。
+int64_t count = updateCount;
+updateCount = 0;
+collectEnabled = true;
+if ((mte3Size & 31) != 0 || mte2Size - mte3Size != 32) {
+    return;
+}
+int64_t windowIdx = mte3Size >> 5;
+if (windowIdx >= 32) {
+    return;
+}
+if (count <= 0) {
+    if (count == 0 && batchCollected) {
+        directWrittenWindowMask_ |= (1U << static_cast<uint32_t>(windowIdx));
+    }
+    return;
+}
+int64_t ubBase = mergeMte3Idx % 2 * 32 * 512;
+int64_t ropeUbBase = mergeMte3Idx % 2 * 32 * 64;
+DataCopyExtParams kvParams;
+kvParams.blockLen = constInfo.headDim * sizeof(KV_T);
+kvParams.srcStride = 0;
+kvParams.dstStride = 0;
+DataCopyExtParams ropeParams;
+ropeParams.blockLen = constInfo.headDimRope * sizeof(KV_T);
+ropeParams.srcStride = 0;
+ropeParams.dstStride = 0;
+```
+
+```cpp
+// service_vector_mla.h:1408-1444
+// 连续的 UB slot 和目标 slot 合并为一个 run。
+// 这里直接从 UB 写 Selection Cache，省去 merge GM 读回。
+int64_t idx = 0;
+while (idx < count) {
+    int64_t destinationSlot = updateDstSlot[idx];
+    int64_t destinationBlockTableIdx = destinationSlot / selectionKvBlockSize_;
+    int64_t destinationBlockOffset = destinationSlot % selectionKvBlockSize_;
+    int32_t destinationBlockNum = selectionKvBlockTableGm_.GetValue(
+        selectionRow * selectionMaxBlockNum_ + destinationBlockTableIdx);
+    int64_t srcStart = updateUbIdx[idx];
+    int64_t runLen = 1;
+    while (idx + runLen < count &&
+           updateDstSlot[idx + runLen] == destinationSlot + runLen &&
+           updateUbIdx[idx + runLen] == srcStart + runLen &&
+           destinationBlockOffset + runLen < selectionKvBlockSize_) {
+        runLen++;
+    }
+    if (destinationBlockNum >= 0) {
+        kvParams.blockCount = runLen;
+        int64_t dstKvAddr =
+            (static_cast<int64_t>(destinationBlockNum) * selectionKvBlockSize_ +
+             destinationBlockOffset) * static_cast<int64_t>(constInfo.headDim);
+        DataCopyPad(selectionKvCacheGm_[dstKvAddr],
+            kvMergUb_[ubBase + srcStart * static_cast<int64_t>(constInfo.headDim)], kvParams);
+        if (constInfo.headDimRope > 0) {
+            ropeParams.blockCount = runLen;
+            int64_t dstRopeAddr =
+                (static_cast<int64_t>(destinationBlockNum) * selectionKvBlockSize_ +
+                 destinationBlockOffset) * static_cast<int64_t>(constInfo.headDimRope);
+            DataCopyPad(selectionKRopeGm_[dstRopeAddr],
+                ropeMergUb_[ropeUbBase + srcStart * static_cast<int64_t>(constInfo.headDimRope)],
+                ropeParams);
+        }
+    }
+    idx += runLen;
+}
+directWrittenWindowMask_ |= (1U << static_cast<uint32_t>(windowIdx));
+```
+
+```cpp
+// service_vector_mla.h:2726-2731
+// 回写函数仍然进入这里。
+// mask 命中后只跳过当前窗口。
+int64_t directWindowIdx = (localOffset - s2GmStartOffset) >> 5;
+if (directWindowIdx < 32 &&
+    ((directWrittenWindowMask_ >> static_cast<uint32_t>(directWindowIdx)) & 1U) != 0) {
+    localOffset += writeCount;
+    continue;
+}
+```
+
+```cpp
+// service_vector_mla.h:3557-3562
+// merge 结果路径始终保留。
+// 直写是否生效由 batchCollected 和窗口门控决定。
+CopyOutMrgeResult(mte2Size, mte3Size, s2GmStartOffset, mergeMte3Idx, runInfo);
+bool batchCollected = directCollectEnabled && useSelectionPlanSource;
+FlushDirectSelectionUpdate(directUpdateDstSlot, directUpdateUbIdx,
+    directUpdateCount, directCollectEnabled, mte3Size, mte2Size,
+    mergeMte3Idx, directSelectionRow, batchCollected);
+```
+
+#### 为什么快
+
+这是**搬运字节和控制流优化**。miss 数据仍要写 merge 缓冲供 C1 使用，但 Selection Cache 更新直接从 UB 写出，省掉 merge GM 的读回和回写前的地址重推导。
+
+#### 生效条件与回退路径
+
+必须同时满足窗口起点 32 对齐、窗口恰好 32 token、`useSelectionPlanSource`、 `sparseBlockSize == 1`、收集未溢出。收集超过 32 条会置 `-1` 放弃直写。`count == 0` 只有在 `batchCollected` 时才设置 mask。成功后 `directWrittenWindowMask_ |= (1U << windowIdx)`。
+
+`CopyOutSelectionUpdateFromKvMerge()` 仍然会被调用。它在 2726-2731 检查 mask，已直写窗口 进入函数后 `continue`，这是函数内短路，不是取消调用。尾窗、溢出窗口和 `MergeKvFromSelection`、`MergeKvFromSelectionWithSparseUpdates` 等特殊快速路径仍由通用回写 兜底，这两个特殊路径带 `!isHelperV0_` 守卫。
+
+#### 代码定位
+
+`FlushDirectSelectionUpdate`、`directUpdateUbIdx`、`directWrittenWindowMask_`。
+
+### 4.4 优化④ 回写兜底路径瘦身（原 Opt02/03/04）
+
+三项都在 `CopyOutSelectionUpdateFromKvMerge`，mask 短路之后才执行。
+
+#### Opt04 按 pair 解码
+
+```cpp
+// service_vector_mla.h:2741-2750
+// 一次读取两个 packed plan 值。
+// base += 2 让低半字和高半字成对处理。
+int64_t cachedPairOffset = -1;
+bool cachedPairTransposed = false;
+for (int64_t base = 0; base < writeCount; base += 2) {
+    int64_t basePlanIdx = localOffset - s2GmStartOffset + base;
+    int64_t cachedPackedPlanIdx = basePlanIdx >> 1;
+    uint32_t cachedPackedPlanValue = packedPlanLocal.GetValue(cachedPackedPlanIdx);
+    int64_t pairCount = (base + 1 < writeCount) ? 2 : 1;
+```
+
+packed plan 原本就存在。本次改动是把逐 token 扫描改为 `base += 2`，复用一次 `GetValue`，省每 token 的除法、缓存比较和奇偶分支。这里不能写成“引入打包”或“计算量减半”。
+
+#### Opt02 缓存 pair 转置关系
+
+paired copy 可能因物理地址反序而交换 UB 内的两个逻辑 token。旧路径对每个 update 重推 `GetRealS2Idx`、`GetKeyGmOffset` 和 `CanUsePairedKvCopy`。新路径用 `cachedPairOffset/cachedPairTransposed` 在同一 pair 内复用关系，命中 Selection 的 pair 直接 跳过 Full KV 地址推导。省的是重复的 GM scalar 读和地址计算，不是 attention 数学。
+
+```cpp
+// service_vector_mla.h:2764-2808
+// 同一个 pair 只计算一次物理转置关系。
+// cachedPairTransposed 复用给 pair 内第二个 update。
+if (constInfo.sparseBlockSize == 1 && pairOffset + 1 < s2ProcessSize) {
+    bool pairTransposed;
+    if (pairOffset == cachedPairOffset) {
+        pairTransposed = cachedPairTransposed;
+    } else {
+        bool pairHasSelectionHit = false;
+        int64_t pairPlanIdx = pairOffset - s2GmStartOffset;
+        if (pairPlanIdx >= 0 && pairPlanIdx + 1 < planCount) {
+            int64_t pairPackedPlanIdx = pairPlanIdx / 2;
+            uint32_t pairPackedPlanValue =
+                pairPackedPlanIdx == cachedPackedPlanIdx ? cachedPackedPlanValue :
+                packedPlanLocal.GetValue(pairPackedPlanIdx);
+            int16_t pairPlan0 = static_cast<int16_t>(pairPackedPlanValue & 0xFFFFU);
+            int16_t pairPlan1 = static_cast<int16_t>(pairPackedPlanValue >> 16);
+            pairHasSelectionHit = IsSelectionPlanHit(pairPlan0) ||
+                IsSelectionPlanHit(pairPlan1);
+        }
+        pairTransposed = false;
+        if (!pairHasSelectionHit) {
+            int64_t realS2Idx0 = -1;
+            int64_t realS2Idx1 = -1;
+            GetRealS2Idx(pairOffset, realS2Idx0, runInfo.topKBaseOffset, runInfo);
+            GetRealS2Idx(pairOffset + 1, realS2Idx1, runInfo.topKBaseOffset, runInfo);
+            int64_t keyOffset0 = GetKeyGmOffset(realS2Idx0, runInfo, s2IdLimit);
+            int64_t keyOffset1 = GetKeyGmOffset(realS2Idx1, runInfo, s2IdLimit);
+            int64_t keySrcStride = 0;
+            int64_t keyRopeSrcStride = 0;
+            bool usedPairedCopy = keyOffset0 >= 0 && keyOffset1 >= 0 &&
+                CanUsePairedKvCopy(realS2Idx0, realS2Idx1, keyOffset0, keyOffset1,
+                    s2IdLimit, runInfo, keySrcStride, keyRopeSrcStride);
+            pairTransposed = usedPairedCopy && keyOffset1 < keyOffset0;
+        }
+        cachedPairOffset = pairOffset;
+        cachedPairTransposed = pairTransposed;
+    }
+}
+```
+
+#### Opt03 稀疏读回
+
+```cpp
+// service_vector_mla.h:2828-2864
+// update 稀疏时按需读取，密集时走整窗分支。
+// 这里增加 copy 次数换取更少的 GM 字节。
+const bool sparseWriteback = (updateCount * 4 <= writeCount);
+if (sparseWriteback) {
+    kvParams.blockCount = 1;
+    ropeParams.blockCount = 1;
+    for (int64_t i = 0; i < updateCount; i++) {
+        int64_t srcSlotIdx = updateSrcIdx[i];
+        DataCopyPad(kvMergUb_[srcSlotIdx * static_cast<int64_t>(constInfo.headDim)],
+            kvMergeGm_[runInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 +
+                       (localOffset + srcSlotIdx) * static_cast<int64_t>(constInfo.headDim)],
+            kvParams, padParams);
+        if (constInfo.headDimRope > 0) {
+            DataCopyPad(ropeMergUb_[srcSlotIdx * static_cast<int64_t>(constInfo.headDimRope)],
+                kvMergeGm_[runInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 +
+                           512 * static_cast<int64_t>(constInfo.headDim) +
+                           (localOffset + srcSlotIdx) * static_cast<int64_t>(constInfo.headDimRope)],
+                ropeParams, padParams);
+        }
+    }
+} else {
+    kvParams.blockCount = writeCount;
+    DataCopyPad(kvMergUb_, kvMergeGm_[runInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 +
+        localOffset * static_cast<int64_t>(constInfo.headDim)], kvParams, padParams);
+    ropeParams.blockCount = writeCount;
+    DataCopyPad(ropeMergUb_, kvMergeGm_[runInfo.loop % MERGE_CACHE_GM_BUF_NUM * 512 * 576 +
+        512 * static_cast<int64_t>(constInfo.headDim) +
+        localOffset * static_cast<int64_t>(constInfo.headDimRope)], ropeParams, padParams);
+}
+```
+
+update 不超过四分之一时只读需要回写的 token。K=512、RoPE=64、2B，32 token/3 update 的 yq 源仓库参考账为 36,864B → 3,456B，约 -90.6%。代价必须同时说明，DataCopy 由 2 条升为 6 条，单条 blockLen 变短，这是“更多小拷贝换更少字节”。阈值不满足时继续整窗读回。
+
+#### 为什么快
+
+Opt04 省**scalar 控制流**，Opt02 省**GM scalar 读与地址计算**，Opt03 省**搬运字节数**， 但 Opt03 不省 DataCopy 条数。
+
+#### 生效条件与回退路径
+
+这三项只作用于未被直写 mask 跳过的通用回写。update 密度超过阈值、pair 不可复用或尾窗时， 保留的通用路径继续执行。
+
+#### 代码定位
+
+`base += 2`、`cachedPairTransposed`、`sparseWriteback`。
+
+### 4.5 优化⑤ pair 地址排序与双块搬运（原 Opt01）
+
+#### 原实现
+
+旧的 `CanUsePairedSelectionCopy` 要求第二个物理 offset 大于第一个。物理地址反序时退回两次 单块搬运，K 和 RoPE 各自发两条 DataCopy。
+
+#### 新实现
+
+这里解决的是离散命中最容易浪费带宽的情况。TopK 中相邻的两个逻辑 token，物理 slot 可能前后颠倒。代码只交换当前 pair 的读取端点，让 stride 变成可用的正向距离，再把两个 block 一次搬入 UB。UB 中的逻辑位置由调用方继续维护，因此下游注意力看到的顺序不变。连续命中先走 `CopyInSelectionKvRun`，离散命中尝试 `CopyInSelectionKvPair`，pair 条件不满足时调用 `CopyInSingleKv`，普通 miss 则由 `CopyInKv` 计算 Full KV 地址后进入同一条单 token 回退路径。
+
+```cpp
+// service_vector_mla.h:1255-1268
+// 只对当前两个命中 slot 做物理地址归一化。
+// TopK 的逻辑顺序保持不变。
+int64_t pairLo = selectionTokenOffset1;
+int64_t pairHi = selectionTokenOffset2;
+if (pairHi < pairLo) {
+    pairLo = selectionTokenOffset2;
+    pairHi = selectionTokenOffset1;
+}
+if (selectionPairedCopyActive_ && selectionHit1 && selectionHit2 &&
+    CanUsePairedSelectionCopy(pairLo, pairHi, kvSrcStride, ropeSrcStride)) {
+    CopyInSelectionKvPair(mte2Size, mte3Size, mergeMte3Idx,
+                          pairLo, kvSrcStride, ropeSrcStride);
+    return;
+}
+```
+
+`CopyInSelectionKvPair`（1212-1231）把 `blockCount` 设为 2，并分别用 `kvSrcStride` 和 `ropeSrcStride` 发 K、RoPE 两条双块 DataCopy。窗口 Phase B 在 3478-3499 也使用同一逻辑。这里**只交换当前这一对的物理读取顺序，不是对 整个 TopK 排序**。连续 run 优先，pair 不成时退回单块 copy，所有分支都有回退。
+
+```cpp
+// service_vector_mla.h:1208-1231
+// blockCount=2 让一次 DataCopy 搬两个 slot。
+// K 与 RoPE 使用各自 stride，写入连续 UB 区域。
+__aicore__ inline void CopyInSelectionKvPair(
+    int64_t &mte2Size, int64_t mte3Size, int64_t mergeMte3Idx,
+    int64_t selectionTokenOffset, int64_t kvSrcStride, int64_t ropeSrcStride)
+{
+    DataCopyExtParams copyParams;
+    copyParams.blockCount = 2;
+    copyParams.blockLen = constInfo.headDim * sizeof(KV_T);
+    copyParams.srcStride = kvSrcStride;
+    copyParams.dstStride = 0;
+    DataCopyPadExtParams<KV_T> padParams;
+    DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * 32 * 512 +
+        (mte2Size - mte3Size) * constInfo.headDim],
+        selectionKvCacheGm_[selectionTokenOffset * constInfo.headDim],
+        copyParams, padParams);
+    copyParams.blockLen = constInfo.headDimRope * sizeof(KV_T);
+    copyParams.srcStride = ropeSrcStride;
+    DataCopyPad(ropeMergUb_[mergeMte3Idx % 2 * 32 * 64 +
+        (mte2Size - mte3Size) * constInfo.headDimRope],
+        selectionKRopeGm_[selectionTokenOffset * constInfo.headDimRope],
+        copyParams, padParams);
+    mte2Size += 2;
+}
+```
+
+pair 条件不满足时，代码会回到 `CopyInSingleKv`，每次只搬一个逻辑 token。它同时覆盖 Selection Cache 命中和 Full KV miss，`selectionTokenOffset` 决定数据源，`mte2Size` 记录写入 UB 的位置。
+
+```cpp
+// service_vector_mla.h:1151-1183
+__aicore__ inline void CopyInSingleKv(
+    int64_t &mte2Size, int64_t mte3Size, int64_t mergeMte3Idx, int64_t realS2Idx,
+    int64_t keyBNBOffset, int64_t selectionTokenOffset,
+    int64_t s2IdLimit, const RunInfo &runInfo)
+{
+    // 两个来源都无效时，当前 token 不进入 merge 缓冲。
+    if (selectionTokenOffset < 0 && keyBNBOffset < 0) {
+        return;
+    }
+    // 尾部 token 可能不足一个 sparse block，先计算实际搬运长度。
+    int64_t validS2Count =
+        (realS2Idx + constInfo.sparseBlockSize > s2IdLimit ?
+            s2IdLimit - realS2Idx : constInfo.sparseBlockSize);
+    DataCopyExtParams intriParams;
+    intriParams.blockLen = validS2Count * constInfo.headDim * sizeof(KV_T);
+    intriParams.blockCount = 1;
+    intriParams.dstStride = 0;
+    intriParams.srcStride = 0;
+    DataCopyPadExtParams<KV_T> padParams;
+    // 命中项从 Selection Cache 读取，未命中项从 Full KV 读取。
+    if (selectionTokenOffset >= 0) {
+        DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * 32 * 512 +
+            (mte2Size - mte3Size) * constInfo.headDim],
+            selectionKvCacheGm_[selectionTokenOffset * constInfo.headDim],
+            intriParams, padParams);
+    } else {
+        DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * 32 * 512 +
+            (mte2Size - mte3Size) * constInfo.headDim],
+            keyGm_[keyBNBOffset * constInfo.headDim], intriParams, padParams);
+    }
+    intriParams.blockLen = validS2Count * constInfo.headDimRope * sizeof(KV_T);
+    if (selectionTokenOffset >= 0) {
+        DataCopyPad(ropeMergUb_[mergeMte3Idx % 2 * 32 * 64 +
+            (mte2Size - mte3Size) * constInfo.headDimRope],
+            selectionKRopeGm_[selectionTokenOffset * constInfo.headDimRope],
+            intriParams, padParams);
+    } else {
+        DataCopyPad(ropeMergUb_[mergeMte3Idx % 2 * 32 * 64 +
+            (mte2Size - mte3Size) * constInfo.headDimRope],
+            keyRopeGm_[keyBNBOffset * constInfo.headDimRope], intriParams, padParams);
+    }
+    mte2Size += validS2Count;
+}
+```
+
+`CopyInKv` 先尝试连续 run 和 pair copy，失败后对两个 token 分别调用 `CopyInSingleKv`。当两个 token 都来自 Full KV 且 `CanUsePairedKvCopy` 不成立时，也会走同一条独立搬运回退路径，并记录各自的 UB 下标供直写或后续回写使用。
+
+```cpp
+// service_vector_mla.h:1272-1286
+// pair copy 失败后，命中项保留 Selection slot，miss 项计算 Full KV 地址。
+// 每个 token 都单独推进 mte2Size，并记录 miss 在 UB 中的槽位。
+int64_t keyOffset1 = selectionHit1 ? -1 : GetKeyGmOffset(realS2Idx1, runInfo, s2IdLimit);
+int64_t keyOffset2 = selectionHit2 ? -1 : GetKeyGmOffset(realS2Idx2, runInfo, s2IdLimit);
+int64_t singleSlot1 = mte2Size - mte3Size;
+CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx, realS2Idx1, keyOffset1,
+               selectionHit1 ? selectionTokenOffset1 : -1, s2IdLimit, runInfo);
+int64_t singleSlot2 = mte2Size - mte3Size;
+CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx, realS2Idx2, keyOffset2,
+               selectionHit2 ? selectionTokenOffset2 : -1, s2IdLimit, runInfo);
+if (!selectionHit1 && keyOffset1 >= 0) {
+    ubTokenIdx1 = singleSlot1;
+}
+if (!selectionHit2 && keyOffset2 >= 0) {
+    ubTokenIdx2 = singleSlot2;
+}
+return;
+```
+
+```cpp
+// service_vector_mla.h:1289-1310
+// 两个 token 都是 Full KV 时，pair stride 不合法也逐个搬运。
+// fallbackSlot 用来把实际写入位置传给后续 Selection Cache 回写。
+if (unlikely(!usePairedCopy)) {
+    int64_t fallbackSlot1 = mte2Size - mte3Size;
+    CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx,
+        realS2Idx1, keyOffset1, -1, s2IdLimit, runInfo);
+    int64_t fallbackSlot2 = mte2Size - mte3Size;
+    CopyInSingleKv(mte2Size, mte3Size, mergeMte3Idx,
+        realS2Idx2, keyOffset2, -1, s2IdLimit, runInfo);
+    if (keyOffset1 >= 0) {
+        ubTokenIdx1 = fallbackSlot1;
+    }
+    if (keyOffset2 >= 0) {
+        ubTokenIdx2 = fallbackSlot2;
+    }
+}
+```
+
+#### 为什么快
+
+这是**DataCopy 条数优化**。满足 stride 时，K 和 RoPE 各由两条变一条。增加的只是当前 pair 的一次比较和可能的交换，UB 逻辑顺序仍靠 pair 转置信息保持。
+
+#### 生效条件与回退路径
+
+要求两个 token 都是有效 Selection hit、paired copy 开关开启、stride 合法且不溢出 int32。 连续命中先走 run，pair 失败走 `CopyInSingleKv`。
+
+#### 代码定位
+
+`pairLo`、`pairHi < pairLo`、`blockCount = 2`。
+
+### 4.6 优化⑥ 全 AIV 子核参与选择更新（P0 修复）
+
+#### 原实现
+
+`workerIdx` 按 `(GetBlockIdx()/2)*2 + GetSubBlockIdx()` 覆盖两个 AIV 子核，但旧的 `workerCount` 只有 `GetBlockNum()`。第二个子核进入越界判断后直接 return，选择更新只使用一半 worker。
+
+```cpp
+// 优化前的 RunAllCoreSelectionUpdate
+// 旧实现只按 block 数量计 worker。
+// workerIdx 实际覆盖两个 AIV 子核。
+uint32_t workerCount = GetBlockNum();
+uint32_t workerIdx = (GetBlockIdx() / 2) * 2 + GetSubBlockIdx();
+if (workerCount == 0 || workerIdx >= workerCount) {
+    return;
+}
+```
+
+#### 新实现
+
+```cpp
+// service_vector_mla.h:2499-2503
+// 这里把两个 AIV 子核都纳入分工。
+// 越界判断因此不会误伤第二个子核。
+uint32_t workerCount = GetBlockNum() * 2;
+uint32_t workerIdx = (GetBlockIdx() / 2) * 2 + GetSubBlockIdx();
+if (workerCount == 0 || workerIdx >= workerCount) return;
+```
+
+#### 为什么快
+
+这是**并行度修复**。单行 plan 处理逻辑没有改，静态分行从半数 AIV 扩展到全部 AIV，省掉 闲置子核带来的墙钟时间。
+
+#### 生效条件与回退路径
+
+只有 `UseSetResidentSelection()` 成立时才进入选择更新。其余场景在函数开头返回，原行为保持不变。
+
+#### 代码定位
+
+`RunAllCoreSelectionUpdate`、`workerCount = GetBlockNum() * 2`。
