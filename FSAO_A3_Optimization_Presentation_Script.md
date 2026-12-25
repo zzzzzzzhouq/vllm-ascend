@@ -54,6 +54,29 @@ for (uint32_t i = 0; i < winLen; ++i) {
 
 Phase B 处理窗口内的 KV 来源。能从 Selection Cache 读取的走缓存路径，Full KV miss 走 UB 搬运路径，必要时再落到单 token 兜底路径。
 
+这里有一段容易被忽略的代码。当前 slot 命中时，代码先向后检查 `slotBuf` 是否连续递增。如果连续，就把多个 token 合成一个 run，再调用 `CopyInSelectionKvRun`。分页布局下还要限制 run 不能跨 Selection Cache block。
+
+```cpp
+int32_t runLen = 1;
+while (cur + runLen < winCount &&
+       slotBuf[cur + runLen] == slotBuf[cur] + runLen) {
+    runLen++;
+}
+if (selectionDirectRowStride_ <= 0 && selectionKvBlockSize_ > 0) {
+    int32_t inBlock = static_cast<int32_t>(selectionKvBlockSize_ -
+        (slotBuf[cur] - 1) % selectionKvBlockSize_);
+    if (runLen > inBlock) runLen = inBlock;
+}
+if (runLen >= 2) {
+    CopyInSelectionKvRun(
+        mte2Size, mte3Size, mergeMte3Idx, selectionTokenOffset, runLen);
+    cur += runLen;
+    continue;
+}
+```
+
+这段代码的意思是，假设当前 slot 是 10，后面依次是 11、12、13，那么四个 token 会合并成一次连续搬运。`cur += runLen` 会直接跳过已经处理的 token。只有 run 长度为 1 时，代码才继续尝试 pair 搬运或单 token 搬运。因此这里减少的是搬运调用次数和重复地址准备，不是把窗口内的 token 扫描完全去掉。
+
 ```cpp
 for (uint32_t i = 0; i < winLen; ++i) {
     if (slotBuf[i] > 0) {

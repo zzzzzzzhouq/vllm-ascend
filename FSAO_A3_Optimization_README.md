@@ -66,6 +66,30 @@ for (int32_t j = 0; j < winCount; j += 2) {
 ```
 
 ```cpp
+// service_vector_mla.h:3454-3476
+// 当前 token 是命中项时，先判断后续 slot 是否连续。
+// 连续命中直接合并成一个 run，一次搬运多个 token。
+int32_t runLen = 1;
+while (cur + runLen < winCount &&
+       slotBuf[cur + runLen] == slotBuf[cur] + runLen) {
+    runLen++;
+}
+if (selectionDirectRowStride_ <= 0 && selectionKvBlockSize_ > 0) {
+    // 分页布局不能跨 Selection Cache block，先把 run 截断在当前 block 内。
+    int32_t inBlock = static_cast<int32_t>(selectionKvBlockSize_ -
+        (slotBuf[cur] - 1) % selectionKvBlockSize_);
+    if (runLen > inBlock) runLen = inBlock;
+}
+if (runLen >= 2) {
+    // 连续命中只生成一次搬运参数，减少逐 token 的地址计算和搬运调用。
+    CopyInSelectionKvRun(
+        mte2Size, mte3Size, mergeMte3Idx, selectionTokenOffset, runLen);
+    cur += runLen;
+    continue;
+}
+```
+
+```cpp
 // service_vector_mla.h:3478-3499
 // 连续命中已经在前面扩展 run。
 // 这里只处理孤立命中，并尝试按物理地址配对。
