@@ -1,5 +1,15 @@
 # FSAO A3 关键优化代码索引
 
+## 关键优化总览
+
+| 序号 | 优化内容 | 主要文件 | 关键代码行 | 核心作用 |
+| --- | --- | --- | --- | --- |
+| 1 | 连续命中合并为 run | `fused_sparse_attention_overlap_service_vector_mla.h` | `3454-3476`、`1187-1205` | 识别连续 Selection Cache slot，一次搬运多个 token，减少逐 token 搬运开销 |
+| 2 | helper 握手与 MergeKv 分工 | `fused_sparse_attention_overlap_kernel_mla.h`、`fused_sparse_attention_overlap_service_vector_mla.h` | kernel `1012-1030`，service `4289-4377` | 目标核发布 credit，helper 完成 MergeKv 后用 done 回报，目标核确认后继续 |
+| 3 | 不同核之间的流水掩盖 | `fused_sparse_attention_overlap_kernel_mla.h` | `820-848`、`1007-1034` | 用 cross-core flag 串起 AIC、AIV 和 helper，让搬运与计算重叠执行 |
+| 4 | UB 直写 Selection Cache | `fused_sparse_attention_overlap_service_vector_mla.h` | `1373-1450`、调用点 `3558-3561`、mask `2726-2731` | 同一份 UB 数据同时写 merge GM 和 Selection Cache，减少中间结果读回及 scalar 回写 |
+| 5 | 全部 AIV 子核参与选择更新 | `fused_sparse_attention_overlap_service_vector_mla.h` | `2493-2510` | 使用 `GetBlockNum() * 2` 分配 worker，扩大 Selection Cache 更新并行度 |
+
 本文只保留汇报后最值得记忆的关键代码位置。行号以当前仓库文件为准，源码后续若继续插入代码，行号可能发生变化。
 
 ## 1. 连续命中合并为 run
